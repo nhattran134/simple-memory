@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
+use crate::core::injection::instruction_warning;
 use crate::core::rank::DEFAULT_QUERY_LIMIT;
 use crate::core::refs::RefsArg;
 use crate::core::tags::{ALL_TAGS, VALID_KINDS, VALID_TAGS};
@@ -520,8 +521,11 @@ impl Server {
         } else {
             Vec::new()
         };
+        let warnings: Vec<String> = instruction_warning(&item_id, str_arg(a, "text"))
+            .into_iter()
+            .collect();
         Ok((
-            json!({"id": item_id, "created": created, "overlaps": overlaps}),
+            json!({"id": item_id, "created": created, "overlaps": overlaps, "warnings": warnings}),
             false,
         ))
     }

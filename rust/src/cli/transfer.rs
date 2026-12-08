@@ -49,5 +49,8 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
     for link in &r.links_missing {
         out.print(&format!("link_missing: {link}"))?;
     }
+    for id in &j.instruction_like {
+        out.print(&format!("instruction_like: {id}"))?;
+    }
     Ok(0)
 }
