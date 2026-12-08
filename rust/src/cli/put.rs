@@ -1,5 +1,6 @@
 //! The `put` command.
 
+use crate::core::injection::instruction_warning;
 use crate::core::refs::RefsArg;
 use crate::error::SmError;
 use crate::py::argparse::Namespace;
@@ -41,6 +42,10 @@ pub fn run(ns: &Namespace, out: &mut Out) -> Result<i32, SmError> {
         },
     )?;
     out.print(&item_id)?;
+    let text = format!("{}\n{body}", ns.get_str("title"));
+    if let Some(w) = instruction_warning(&item_id, &text) {
+        out.eprint(&w)?;
+    }
     if created {
         for line in put_overlaps(&item_id, None, None)? {
             out.eprint(&line)?;
