@@ -153,6 +153,10 @@ pub fn scan_omp(
             if scan.cwd.is_empty() {
                 scan.cwd = str_of(dict_get(&row, "cwd")).to_string();
             }
+            // a handoff names its parent in both keys, a resume or branch only in `parentSession`
+            scan.continued |= ["continuationOf", "parentSession"]
+                .iter()
+                .any(|k| !str_of(dict_get(&row, k)).is_empty());
             start = start.or(epoch_of(str_of(dict_get(&row, "timestamp")))?);
             continue;
         }
