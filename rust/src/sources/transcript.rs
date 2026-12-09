@@ -128,7 +128,7 @@ fn or_empty_get<'a>(v: Option<&'a PyValue>, key: &str) -> Result<Option<&'a PyVa
     }
 }
 
-fn texts(content: Option<&PyValue>) -> Result<Vec<String>, SmError> {
+pub(crate) fn texts(content: Option<&PyValue>) -> Result<Vec<String>, SmError> {
     if let Some(PyValue::Str(s)) = content {
         return Ok(vec![s.clone()]);
     }
