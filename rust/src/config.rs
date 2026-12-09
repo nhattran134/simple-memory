@@ -86,6 +86,9 @@ pub fn defaults() -> PyValue {
                 ("since_days", int(14)),
                 ("min_prompts", int(5)),
                 ("max_per_run", int(5)),
+                // live items for sessions in progress; a busy session is carded after this long
+                ("live", PyValue::Bool(true)),
+                ("max_active_hours", int(3)),
                 ("model", s("haiku")),
                 ("timeout", float(120.0)),
                 ("dialogue_chars", int(30000)),

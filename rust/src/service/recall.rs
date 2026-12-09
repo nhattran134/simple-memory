@@ -1589,6 +1589,8 @@ pub fn run_prompt_hook(
         (sid, sess)
     };
     let first = session.as_ref().is_some_and(|s| s.pos == "first");
+    // this session's own live item holds the turns it already has: never inject it back
+    let own_live = format!("{}{session_id}", crate::service::capture::LIVE_PREFIX);
     let model = or(get_or_none(hook_cfg, "model"), &s("haiku")).py_str();
     let mut notices = vec![if first {
         catch_up_failure_line(&home_path)?
@@ -1801,7 +1803,7 @@ pub fn run_prompt_hook(
                     .collect();
                 let kept: Vec<Item> = fetched
                     .into_iter()
-                    .filter(|it| !injected.contains(&it.id))
+                    .filter(|it| !injected.contains(&it.id) && it.source != own_live)
                     .collect();
                 finish(
                     row,
@@ -1958,7 +1960,7 @@ pub fn run_prompt_hook(
         .collect();
     let kept: Vec<Item> = fetched
         .into_iter()
-        .filter(|it| !injected.contains(&it.id))
+        .filter(|it| !injected.contains(&it.id) && it.source != own_live)
         .collect();
     finish(
         &mut row,
