@@ -919,11 +919,21 @@ fn session_repo(
     })
 }
 
+/// The opening sentence of `rules`, which starts every model call's prompt built from it.
+fn rules_head(rules: &'static str) -> &'static str {
+    rules.split_once(". ").map_or(rules, |(head, _)| head)
+}
+
 /// The opening sentence of `CARD_RULES`, which starts every card call's prompt.
 fn card_rules_head() -> &'static str {
-    CARD_RULES
-        .split_once(". ")
-        .map_or(CARD_RULES, |(head, _)| head)
+    rules_head(CARD_RULES)
+}
+
+/// Whether a session's first prompt is one of sm's own model calls (a card, or a recall query
+/// rewrite) run through agy: such a session holds nothing of the owner's work.
+fn is_sm_model_call(first_prompt: &str) -> bool {
+    first_prompt.contains(card_rules_head())
+        || first_prompt.contains(rules_head(crate::service::recall::RULES))
 }
 
 /// Replace `sid`'s live item with one read from its transcript now. A session with no owner prompt
@@ -942,8 +952,8 @@ fn write_live(
         r => r?,
     };
     let source = format!("{LIVE_PREFIX}{sid}");
-    // sm's own card call through agy is a session too: it holds nothing of the owner's work
-    let repo = if scan.prompts == 0 || scan.first_prompt.contains(card_rules_head()) {
+    // sm's own model calls through agy are sessions too: they hold nothing of the owner's work
+    let repo = if scan.prompts == 0 || is_sm_model_call(&scan.first_prompt) {
         String::new()
     } else {
         repo_of(&scan)?
@@ -1459,6 +1469,19 @@ mod tests {
             card_rules_head(),
             "You write a session card for a memory store"
         );
+    }
+
+    #[test]
+    fn sm_model_calls_are_card_and_recall_rewrite_prompts_only() {
+        let card = format!("/plan {CARD_RULES}\n\n--- INPUT ---\nexcerpt");
+        let rewrite = format!(
+            "/plan {}\n\n--- INPUT ---\nfix the sm recall error",
+            crate::service::recall::RULES
+        );
+        assert!(is_sm_model_call(&card));
+        assert!(is_sm_model_call(&rewrite));
+        assert!(!is_sm_model_call("fix the sm recall error"));
+        assert!(!is_sm_model_call("You turn one message into a plan"));
     }
 
     #[test]
