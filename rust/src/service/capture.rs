@@ -358,6 +358,10 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     });
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if r.timeout.is_some() {
+        // own group, so a timeout kill also reaches what the child started (sm-llm's claude/agy)
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
     let mut child = cmd.spawn().map_err(|e| {
         SmError::os(
             e.raw_os_error().unwrap_or(libc::ENOENT),
@@ -390,6 +394,10 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     let (status, (out, err)) = match exchanged {
         Ok(v) => v,
         Err(e) => {
+            if r.timeout.is_some() {
+                // SAFETY: kill(2) on the group this function made; the child is not reaped yet, so the id is ours
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
@@ -1542,6 +1550,35 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(e.class, "UnicodeDecodeError");
+    }
+
+    #[test]
+    fn run_process_timeout_also_kills_the_childs_own_children() {
+        // sm-llm runs claude/agy as its child; a timeout must not leave them running
+        let dir = std::env::temp_dir().join(format!("sm-pgkill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let r = Run {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("/bin/sleep 30 & echo $! > {}; wait", pidfile.display()),
+            ],
+            timeout: Some(0.5),
+            text: true,
+            ..Default::default()
+        };
+        assert!(run_process(&r).is_err());
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: signal 0 only checks that the pid exists
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!alive, "grandchild {pid} outlived the timeout");
     }
 
     #[test]

@@ -465,6 +465,21 @@ fn rewrite(prompt: &str, f: &PFake) -> Result<String, SmError> {
 }
 
 #[test]
+fn answered_by_names_agy_only_when_sm_llm_says_so() {
+    let line = "sm-llm: claude exited 1 (You've hit your 5-hour limit); answered by agy gemini-4-hydrogen-low\n";
+    assert_eq!(
+        answered_by(line).as_deref(),
+        Some("agy:gemini-4-hydrogen-low")
+    );
+    assert_eq!(answered_by(""), None);
+    assert_eq!(
+        answered_by("orca-agent-view: hooks module not loaded"),
+        None
+    );
+    assert_eq!(answered_by("answered by agy "), None);
+}
+
+#[test]
 fn rewrite_query_sends_the_question_after_a_long_paste() {
     // test_rewrite_query_sends_the_question_after_a_long_paste
     let fake = PFake::out("QX7 pipeline failure\n");
