@@ -211,7 +211,7 @@ impl Env {
             "omp_root = \"\"\n"
         };
         let text = format!(
-            "[capture]\nroot = \"{}\"\n{agy}{omp}{capture_extra}\n{bin}{other}",
+            "[capture]\nenabled = true\nroot = \"{}\"\n{agy}{omp}{capture_extra}\n{bin}{other}",
             self.root.display()
         );
         common::write(&self.home.join("config.toml"), &text);
@@ -1338,6 +1338,47 @@ fn cli_import_sessions_dry_run_prints_counts() {
 }
 
 #[test]
+fn cli_import_sessions_writes_no_card_while_capture_is_off() {
+    let env = Env::new();
+    let cfg = env.home.join("config.toml");
+    common::write(
+        &cfg,
+        &format!(
+            "[capture]\nroot = \"{}\"\nagy_root = \"\"\n",
+            env.root.display()
+        ),
+    );
+    let rows: Vec<Value> = (0..5)
+        .map(|k| {
+            ask(
+                &format!("ask {k}"),
+                json!({"cwd": env.repo.to_str().unwrap()}),
+            )
+        })
+        .collect();
+    env.transcript(SID_A, &rows, now_epoch() - 2.0 * HOUR);
+    let (code, out, err) = common::sm(&env.home, &["import", "sessions"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err.trim_end(),
+        format!(
+            "sm import sessions: session cards are off: set enabled = true under [capture] in {} \
+             to write them (they send transcript excerpts to Haiku); --dry-run shows what they \
+             would hold",
+            cfg.display()
+        )
+    );
+    assert!(env.calls().is_empty(), "no model call while capture is off");
+    // a dry run calls no model, so it still shows what the cards would hold
+    let (code, out, err) = common::sm(&env.home, &["import", "sessions", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("import sessions (dry-run): scanned=1 "),
+        "{out}"
+    );
+}
+
+#[test]
 fn cli_import_sessions_reports_a_missing_root() {
     let env = Env::new();
     common::write(
@@ -2244,6 +2285,53 @@ fn a_session_busy_past_max_active_hours_is_carded_while_in_progress() {
     let (_, out, _) = env.sm(&["import", "sessions"]);
     assert!(out.contains("active=1"), "{out}");
     assert_eq!(live_items(&env.home).len(), 1);
+}
+
+#[test]
+fn a_note_put_by_hand_with_a_live_source_survives_the_sweep() {
+    let env = Env::new();
+    env.omp_config();
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        "live:demo",
+        "keep this note",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    // and one named like a real session's live item, which its swap must not take either
+    let (rc, _, err) = env.sm(&[
+        "put",
+        "--repo",
+        "beta",
+        "--tag",
+        "decided",
+        "--source",
+        &format!("live:{OMP_SID}"),
+        "keep this one too",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    write_rows(
+        &env.omp_log(),
+        &omp_rows(env.repo.to_str().unwrap(), 2),
+        now_epoch() - 60.0,
+    );
+    env.sm(&["import", "sessions"]);
+    std::fs::remove_file(env.omp_log()).unwrap();
+    let (rc, _, err) = env.sm(&["import", "sessions"]);
+    assert_eq!(rc, 0, "{err}");
+    let conn = common::open(&env.home);
+    let kept: Vec<String> = conn
+        .prepare("SELECT body FROM items WHERE source LIKE 'live:%' ORDER BY body")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(kept, ["keep this note", "keep this one too"]);
 }
 
 #[test]

@@ -1395,6 +1395,22 @@ pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
     }
 }
 
+/// Does the store hold a live item from `source`? Best effort: a store that cannot answer here fails
+/// the search after this, which reports it.
+fn has_item_from(home: Option<&str>, source: &str, deadline: Instant) -> bool {
+    db_path_for(home)
+        .ok()
+        .and_then(|p| connect(&p.to_string_lossy(), Some(deadline)).ok())
+        .is_some_and(|c| {
+            c.query_row(
+                "SELECT 1 FROM items WHERE source = ? AND tags = 'session-live' LIMIT 1",
+                [source],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn haiku_search_and_floor(
     cfg: &toml::Value,
@@ -1557,6 +1573,8 @@ pub fn run_prompt_hook_json(
     let first = session.as_ref().is_some_and(|s| s.pos == "first");
     // this session's own live item holds the turns it already has: never inject it back
     let own_live = format!("{}{session_id}", crate::service::capture::LIVE_PREFIX);
+    // a note put by hand with that source is the owner's: only the item capture wrote is dropped
+    let is_own_live = |it: &Item| it.source == own_live && it.tags == "session-live";
     let model = match hook_cfg.get("model") {
         Some(v) if toml_truthy(v) => toml_py_str(v),
         _ => "haiku".to_string(),
@@ -1687,7 +1705,12 @@ pub fn run_prompt_hook_json(
         .as_ref()
         .map(|x| x.injected.iter().cloned().collect())
         .unwrap_or_default();
-    let fetch_limit = (limit + injected.len() as i64).min(MAX_QUERY_LIMIT);
+    // the rows the search fetches past `limit`, as they are dropped after it: the injected ones
+    // and this session's own live item. A store read, so it is timed with the search.
+    let skipped = || {
+        injected.len() as i64
+            + i64::from(!session_id.is_empty() && has_item_from(home, &own_live, deadline))
+    };
     let projects = toml_or(hook_cfg.get("projects"), &empty_tbl).clone();
     // The store's lock wait ended (at the deadline or at its own cap), or the repo lookup's git
     // call ran into the deadline.
@@ -1716,7 +1739,7 @@ pub fn run_prompt_hook_json(
         let found = local_query(
             &prompt,
             limit,
-            injected.len() as i64,
+            skipped(),
             Some(&projects),
             "",
             home,
@@ -1768,7 +1791,7 @@ pub fn run_prompt_hook_json(
                     .collect();
                 let kept: Vec<Item> = fetched
                     .into_iter()
-                    .filter(|it| !injected.contains(&it.id) && it.source != own_live)
+                    .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
                     .collect();
                 finish(
                     row,
@@ -1882,6 +1905,7 @@ pub fn run_prompt_hook_json(
         row.insert("scopes".into(), json!(matched_scopes));
     }
     let db_started = Instant::now();
+    let fetch_limit = (limit + skipped()).min(MAX_QUERY_LIMIT);
     let fetched = if min_idf == 0.0 {
         let a = QueryArgs {
             limit: fetch_limit,
@@ -1939,7 +1963,7 @@ pub fn run_prompt_hook_json(
         .collect();
     let kept: Vec<Item> = fetched
         .into_iter()
-        .filter(|it| !injected.contains(&it.id) && it.source != own_live)
+        .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
         .collect();
     finish(
         &mut row,
@@ -2739,6 +2763,13 @@ mod tests {
                 "3.0".to_string()
             )
         );
+
+        // a floor that is set is used as set, even at the default's value: no cap
+        for set in ["7.0", "8.0"] {
+            let strict = home_with(19, &format!("{config}local_min_idf = {set}\n"), &item);
+            assert_eq!(hook(&strict, &fake, prompt, ""), None, "{set}");
+            assert_eq!(field(&rows(&strict)[0], "local_min_idf"), set);
+        }
     }
 
     #[test]
