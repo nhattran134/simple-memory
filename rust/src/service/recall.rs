@@ -473,6 +473,7 @@ pub type Runner<'a> =
 
 /// `rewrite_query(prompt, system, model=..., timeout=..., claude_bin=..., workdir=..., runner=...)`:
 /// the model's query, or "" when it answers NONE. Errors on a failed call.
+#[cfg(test)]
 pub fn rewrite_query(
     prompt: &str,
     system: &str,
