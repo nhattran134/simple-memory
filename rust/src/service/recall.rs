@@ -482,6 +482,27 @@ pub fn rewrite_query(
     workdir: Option<&str>,
     runner: Runner,
 ) -> Result<String, SmError> {
+    rewrite_query_answered(prompt, system, model, timeout, claude_bin, workdir, runner)
+        .map(|(query, _)| query)
+}
+
+/// "agy:<model>" when the claude_bin wrapper (sm-llm) says on stderr that agy answered
+/// in place of claude ("... answered by agy <model>"); None otherwise.
+pub fn answered_by(stderr: &str) -> Option<String> {
+    let (_, rest) = stderr.rsplit_once("answered by agy ")?;
+    rest.split_whitespace().next().map(|m| format!("agy:{m}"))
+}
+
+/// `rewrite_query` plus who answered, from `answered_by`.
+pub fn rewrite_query_answered(
+    prompt: &str,
+    system: &str,
+    model: &str,
+    timeout: f64,
+    claude_bin: &str,
+    workdir: Option<&str>,
+    runner: Runner,
+) -> Result<(String, Option<String>), SmError> {
     let binary = if !claude_bin.is_empty() {
         claude_bin.to_string()
     } else if let Some(found) = crate::service::setup::which("claude", None) {
@@ -528,7 +549,7 @@ pub fn rewrite_query(
             proc.returncode
         )));
     }
-    Ok(clean_query(&proc.stdout))
+    Ok((clean_query(&proc.stdout), answered_by(&proc.stderr)))
 }
 
 // ---------------------------------------------------------------- payloads and state files
@@ -1801,7 +1822,7 @@ pub fn run_prompt_hook_json(
         cfg_timeout
     };
     let rewrite_started = Instant::now();
-    let result = rewrite_query(
+    let result = rewrite_query_answered(
         &prompt,
         &system,
         &model,
@@ -1812,7 +1833,12 @@ pub fn run_prompt_hook_json(
     );
     let rewrite_ms = rewrite_started.elapsed().as_millis() as i64;
     let query = match result {
-        Ok(q) => q,
+        Ok((q, by)) => {
+            if let Some(by) = by {
+                row.insert("answered_by".into(), json!(by));
+            }
+            q
+        }
         Err(e) if e.is(Base::Os) || e.is(Base::Runtime) || e.class == "TimeoutExpired" => {
             let timed_out = e.class == "TimeoutExpired";
             let error = if timed_out {
