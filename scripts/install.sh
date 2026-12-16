@@ -27,9 +27,12 @@ ln -s "sm" "$tmp_link"
 mv -f "$tmp_link" "$dest_dir/simple-memory"
 
 "$dest_dir/sm" --version
+# An `sm` on PATH that is this file (for example a link to it) needs no PATH hint.
+on_path=$(command -v sm || true)
 case ":${PATH:-}:" in
     *":$dest_dir:"*) ;;
     *)
+        [[ -n $on_path && $on_path -ef $dest_dir/sm ]] && exit 0
         printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$dest_dir" "$dest_dir"
         ;;
 esac
