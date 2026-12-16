@@ -308,7 +308,7 @@ Environment variables:
 - `SIMPLE_MEMORY_HOME`: Override `~/.simple-memory`.
 - `SM_UTC_OFFSET`: Explicit offset (`+00:00`, `-05:00`, `Z`, `+0530`) overriding OS local timezone (`localtime_r`).
 - `SM_PROMPT_HOOK=0`: Disable prompt-hook recall and background catch-up for one process tree (such as subagent runs).
-- A headless Claude Code run (`claude -p` or the SDK, which set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) gets no prompt-hook recall and calls no model. `SM_PROMPT_HOOK=1` turns recall on for such a run.
+- A headless Claude Code run (`claude -p` or the SDK, which set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) gets no prompt-hook recall, starts no background catch-up and calls no model. `SM_PROMPT_HOOK=1` turns recall on for such a run. An agy hook ignores this variable.
 - `SM_BINARY_PATH`: Explicit path to a `sm` binary for the npm wrapper; exits with an error if the path does not exist instead of falling back.
 - `SM_SKIP_DOWNLOAD=1`: Skip the npm `postinstall` GitHub Release binary fallback download.
 - `SM_NO_UPDATE_CHECK=1`: Disable the npm wrapper's 24-hour interactive update reminder.

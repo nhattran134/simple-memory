@@ -59,8 +59,9 @@ fn read_stdin() -> Result<String, SmError> {
         .replace('\r', "\n"))
 }
 
-/// The hook context for one payload text, or the error `_hook_prompt` prints. `off` is the
-/// caller's `SM_PROMPT_HOOK=0`: the payload is still parsed, and nothing else runs.
+/// The hook context for one payload text, or the error `_hook_prompt` prints. `off` comes from
+/// `recall_off`: the caller's `SM_PROMPT_HOOK=0`, or a headless Claude Code run with no
+/// `SM_PROMPT_HOOK=1`. The payload is still parsed, and nothing else runs, catch-up included.
 pub fn hook_context(
     stdin: &str,
     agy: bool,
@@ -106,11 +107,17 @@ pub fn hook_context(
 }
 
 /// Recall is off for `SM_PROMPT_HOOK=0`, and for a headless Claude Code run (`claude -p` or the
-/// SDK set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) unless `SM_PROMPT_HOOK=1` turns it on.
-pub fn recall_off(switch: Option<&std::ffi::OsStr>, entrypoint: Option<&std::ffi::OsStr>) -> bool {
+/// SDK set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) unless `SM_PROMPT_HOOK=1` turns it on. The
+/// entrypoint describes Claude Code only, so an agy hook (`agy`) ignores one it inherited.
+pub fn recall_off(
+    switch: Option<&std::ffi::OsStr>,
+    entrypoint: Option<&std::ffi::OsStr>,
+    agy: bool,
+) -> bool {
     match switch.and_then(|v| v.to_str()) {
         Some("0") => true,
         Some("1") => false,
+        _ if agy => false,
         _ => entrypoint
             .and_then(|v| v.to_str())
             .is_some_and(|e| e.starts_with("sdk")),
@@ -123,6 +130,7 @@ pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
     let off = recall_off(
         std::env::var_os("SM_PROMPT_HOOK").as_deref(),
         std::env::var_os("CLAUDE_CODE_ENTRYPOINT").as_deref(),
+        agy,
     );
     let context =
         match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
@@ -348,8 +356,19 @@ mod tests {
     fn recall_is_off_for_a_headless_run_unless_the_switch_turns_it_on() {
         use std::ffi::OsStr;
         let off = |switch: Option<&str>, entry: Option<&str>| {
-            recall_off(switch.map(OsStr::new), entry.map(OsStr::new))
+            recall_off(switch.map(OsStr::new), entry.map(OsStr::new), false)
         };
+        let agy_off = |switch: Option<&str>, entry: Option<&str>| {
+            recall_off(switch.map(OsStr::new), entry.map(OsStr::new), true)
+        };
+        assert!(
+            !agy_off(None, Some("sdk-cli")),
+            "an agy hook under a headless parent keeps recall"
+        );
+        assert!(
+            agy_off(Some("0"), Some("cli")),
+            "SM_PROMPT_HOOK=0 is off for agy too"
+        );
         assert!(off(None, Some("sdk-cli")), "claude -p gets no recall");
         assert!(off(None, Some("sdk-py")), "an SDK run gets no recall");
         assert!(
