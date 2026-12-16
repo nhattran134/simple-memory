@@ -658,8 +658,7 @@ pub fn roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
         toml::Value::String(s) => Ok(s.chars().map(String::from).collect()),
         toml::Value::Table(m) => Ok(m.keys().cloned().collect()),
         other => Err(SmError::type_(format!(
-            "'{}' object is not iterable",
-            toml_type_name(other)
+            "repos.roots holds {other}, which is not a list; for example roots = [\"~/Documents/GitHub\"]"
         ))),
     }
 }

@@ -192,7 +192,11 @@ fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmErr
 }
 
 fn json_iterate(v: &Value) -> Result<Vec<Cow<'_, Value>>, SmError> {
-    let not_iterable = |name: &str| Err(SmError::type_(format!("'{name}' object is not iterable")));
+    let not_iterable = |name: &str| {
+        Err(SmError::type_(format!(
+            "message content is a {name}, not a list of blocks"
+        )))
+    };
     match v {
         Value::Array(a) => Ok(a.iter().map(Cow::Borrowed).collect()),
         Value::Object(m) => Ok(m

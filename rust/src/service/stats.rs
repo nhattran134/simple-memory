@@ -110,8 +110,7 @@ fn ids_of(r: &Value, key: &str) -> Result<Vec<String>, SmError> {
         Some(Value::Object(m)) => Ok(m.keys().cloned().collect()),
         Some(Value::String(s)) => Ok(s.chars().map(String::from).collect()),
         Some(other) => Err(SmError::type_(format!(
-            "'{}' object is not iterable",
-            json_type_name(other)
+            "usage.log field '{key}' holds {other}, which is not a list of ids"
         ))),
     }
 }

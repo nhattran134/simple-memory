@@ -2283,8 +2283,7 @@ fn a_store_error_that_is_no_lock_in_the_local_path_writes_local_error() {
 fn an_exception_in_the_local_path_writes_local_error_and_injects_nothing() {
     // test_an_exception_in_the_local_path_writes_local_error_and_injects_nothing. Python patches
     // local_query to raise ValueError("boom"); Rust has no seam, so a real error stands in:
-    // `projects = 5` makes local_candidates iterate an int. The expected text comes from running
-    // Python's local_candidates(prompt, 5) (TypeError: 'int' object is not iterable).
+    // `projects = 5` makes local_candidates iterate an int, which sm names in plain words.
     let h = py_home();
     set_config(&h, "[prompt_hook]\nmodel = \"none\"\nprojects = 5\n");
     assert_eq!(
@@ -2297,7 +2296,7 @@ fn an_exception_in_the_local_path_writes_local_error_and_injects_nothing() {
     );
     assert_eq!(
         local_row(&h),
-        json!({"path": "local", "fallback": "off", "local_error": "TypeError: 'int' object is not iterable", "dropped": [], "query": "", "ids": []})
+        json!({"path": "local", "fallback": "off", "local_error": "TypeError: prompt_hook.projects holds 5, which is not a table of project codes", "dropped": [], "query": "", "ids": []})
     );
 }
 

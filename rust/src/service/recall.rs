@@ -136,8 +136,7 @@ fn project_codes(projects: &toml::Value) -> Result<Vec<String>, SmError> {
             .collect(),
         other if !toml_truthy(other) => Ok(Vec::new()),
         other => Err(SmError::type_(format!(
-            "'{}' object is not iterable",
-            toml_type_name(other)
+            "prompt_hook.projects holds {other}, which is not a table of project codes"
         ))),
     }
 }

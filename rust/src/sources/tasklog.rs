@@ -837,7 +837,9 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
                 YamlOwned::Sequence(xs) => xs.iter().collect(),
                 YamlOwned::Mapping(m) => m.keys().collect(),
                 YamlOwned::Value(ScalarOwned::Boolean(_)) => {
-                    return Err(SmError::type_("'bool' object is not iterable"));
+                    return Err(SmError::type_(
+                        "commits holds true or false, which is not a commit id or a list of ids",
+                    ));
                 }
                 _ => return Err(SmError::type_("commits value is not iterable")),
             };
@@ -1157,7 +1159,10 @@ mod tests {
         );
         let e =
             parse_tasklog_file(&write(d.path(), "e.yaml", b"id: e\ncommits: true\n")).unwrap_err();
-        assert_eq!(e.python_text(), "TypeError: 'bool' object is not iterable");
+        assert_eq!(
+            e.python_text(),
+            "TypeError: commits holds true or false, which is not a commit id or a list of ids"
+        );
     }
 
     #[test]

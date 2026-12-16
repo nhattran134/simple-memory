@@ -11,6 +11,7 @@
 ### Fixed
 
 - A `[repos] roots` entry that is not a string, such as `roots = [5]`, now gives `repos.roots holds 5, which is not a path; write each root in quotes, for example roots = ["~/Documents/GitHub"]`. It gave Python's `argument should be a str or an os.PathLike object ...`.
+- The other config and log errors that still used Python's wording now say in plain words what the value is and what was expected. For example `[prompt_hook] min_idf = []` gives `[] is not a number`, not `float() argument must be a string or a real number, not 'list'`, and `[automemory] root = 3` gives `3 is not a path; write the path in quotes`. Exit codes are the same.
 
 ## 0.9.0
 
