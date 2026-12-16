@@ -645,17 +645,14 @@ pub fn aliases_val(cfg: &toml::Value) -> Aliases {
 pub fn roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     let repos = cfg.get("repos").ok_or_else(|| SmError::key("repos"))?;
     let raw = repos.get("roots").ok_or_else(|| SmError::key("roots"))?;
-    let not_path = |t: &str| {
-        SmError::type_(format!(
-            "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{t}'"
-        ))
-    };
     match raw {
         toml::Value::Array(items) => items
             .iter()
             .map(|item| match item {
                 toml::Value::String(s) => Ok(s.clone()),
-                other => Err(not_path(toml_type_name(other))),
+                other => Err(SmError::value(format!(
+                    "repos.roots holds {other}, which is not a path; write each root in quotes, for example roots = [\"~/Documents/GitHub\"]"
+                ))),
             })
             .collect(),
         toml::Value::String(s) => Ok(s.chars().map(String::from).collect()),
@@ -1276,19 +1273,20 @@ mod tests {
                 "<home>/config.toml: repos.roots must be a list, for example {example}"
             ))
         };
-        let not_a_path = |t: &str| {
+        let not_a_path = |v: &str| {
             Err(format!(
-                "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{t}'"
+                "ValueError: repos.roots holds {v}, which is not a path; write each root in quotes, for example roots = [\"~/Documents/GitHub\"]"
             ))
         };
         assert_eq!(
             got("[\"/x\", \"~/y\"]"),
             Ok(vec!["/x".to_string(), "~/y".to_string()])
         );
-        assert_eq!(got("[07:32]"), not_a_path("time"));
-        assert_eq!(got("[\"/x\", 1]"), not_a_path("int"));
-        assert_eq!(got("[1979-05-27]"), not_a_path("date"));
-        assert_eq!(got("[[\"a\"]]"), not_a_path("list"));
+        assert_eq!(got("[07:32]"), not_a_path("07:32"));
+        assert_eq!(got("[\"/x\", 1]"), not_a_path("1"));
+        assert_eq!(got("[1979-05-27]"), not_a_path("1979-05-27"));
+        assert_eq!(got("[[\"a\"]]"), not_a_path("[\"a\"]"));
+        assert_eq!(got("[5]"), not_a_path("5"));
         // A value that is not a list stops at load, so it is never walked as an iterable.
         assert_eq!(got("07:32"), not_a_list("[]"));
         assert_eq!(got("5"), not_a_list("[]"));

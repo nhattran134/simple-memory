@@ -8,6 +8,10 @@
 - `sm update` installs the exact version it found, such as `simple-memory@0.10.0`, not `simple-memory@latest`, since pnpm 12 resolves `@latest` to an older release until the newest one is older than its `minimumReleaseAge` (about a day).
 - The update notice the npm wrapper prints says only `Run: sm update`, which picks npm or pnpm. It no longer suggests `npm install -g simple-memory@latest`, which gave a pnpm user a second copy under npm.
 
+### Fixed
+
+- A `[repos] roots` entry that is not a string, such as `roots = [5]`, now gives `repos.roots holds 5, which is not a path; write each root in quotes, for example roots = ["~/Documents/GitHub"]`. It gave Python's `argument should be a str or an os.PathLike object ...`.
+
 ## 0.9.0
 
 ### Added
