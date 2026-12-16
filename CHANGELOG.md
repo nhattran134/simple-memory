@@ -8,6 +8,7 @@
 - `sm update` installs the exact version it found, such as `simple-memory@0.10.0`, not `simple-memory@latest`, since pnpm 12 resolves `@latest` to an older release until the newest one is older than its `minimumReleaseAge` (about a day).
 - The update notice the npm wrapper prints says only `Run: sm update`, which picks npm or pnpm. It no longer suggests `npm install -g simple-memory@latest`, which gave a pnpm user a second copy under npm.
 - A headless Claude Code run (`claude -p` or the SDK, `CLAUDE_CODE_ENTRYPOINT=sdk-...`) gets no prompt-hook recall, so judge and eval scripts no longer call Haiku on every prompt or open a backoff that turns the rewrite off for interactive sessions. Set `SM_PROMPT_HOOK=1` to keep recall for such a run.
+- Each catchup.log row also names `caller_pid`, the process that started the run (for a catch-up the prompt hook starts, the harness that ran the hook), and `cwd`, so two runs that saw different files can be traced to their callers.
 
 ### Fixed
 

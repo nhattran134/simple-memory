@@ -1231,7 +1231,13 @@ fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Resu
         touch(&stamp)?;
         let exe = std::env::current_exe().map_err(|e| SmError::from_io(&e, None))?;
         let mut c = Command::new(exe);
-        c.args(CATCH_UP_ARGS).env("SIMPLE_MEMORY_HOME", home);
+        c.args(CATCH_UP_ARGS)
+            .env("SIMPLE_MEMORY_HOME", home)
+            // the harness that ran the hook, for the catch-up row
+            .env(
+                "SM_CATCHUP_CALLER",
+                std::os::unix::process::parent_id().to_string(),
+            );
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

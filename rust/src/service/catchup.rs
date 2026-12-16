@@ -408,6 +408,9 @@ pub struct CatchupRow {
     pub ok: bool,
     pub ms: i64,
     pub parts: IndexMap<&'static str, PartRow>,
+    /// Who started the run: the hook's parent (`SM_CATCHUP_CALLER`), else this process's parent.
+    pub caller_pid: u32,
+    pub cwd: String,
 }
 
 impl CatchupRow {
@@ -434,6 +437,8 @@ impl CatchupRow {
             "ok": self.ok,
             "ms": self.ms,
             "parts": Value::Object(parts),
+            "caller_pid": self.caller_pid,
+            "cwd": self.cwd,
         })
     }
 }
@@ -459,6 +464,13 @@ pub fn run_catchup(home: Option<&str>) -> Result<Option<CatchupRow>, SmError> {
         ok: true,
         ms: 0,
         parts: IndexMap::new(),
+        caller_pid: std::env::var("SM_CATCHUP_CALLER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(std::os::unix::process::parent_id),
+        cwd: std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     };
     for (name, part) in PARTS {
         let t0 = Instant::now();
