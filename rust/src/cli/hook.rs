@@ -107,10 +107,25 @@ pub fn hook_context(
     Ok(parts.join("\n"))
 }
 
+/// Recall is off for `SM_PROMPT_HOOK=0`, and for a headless Claude Code run (`claude -p` or the
+/// SDK set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) unless `SM_PROMPT_HOOK=1` turns it on.
+pub fn recall_off(switch: Option<&std::ffi::OsStr>, entrypoint: Option<&std::ffi::OsStr>) -> bool {
+    match switch.and_then(|v| v.to_str()) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => entrypoint
+            .and_then(|v| v.to_str())
+            .is_some_and(|e| e.starts_with("sdk")),
+    }
+}
+
 /// Always exit 0 with valid hook output.
 pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
     // the one read of the off switch, so nothing below depends on the caller's environment
-    let off = std::env::var_os("SM_PROMPT_HOOK").is_some_and(|v| v == "0");
+    let off = recall_off(
+        std::env::var_os("SM_PROMPT_HOOK").as_deref(),
+        std::env::var_os("CLAUDE_CODE_ENTRYPOINT").as_deref(),
+    );
     let context =
         match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
             Ok(c) => c,
@@ -328,6 +343,35 @@ mod tests {
             .unwrap_err()
             .class,
             "JSONDecodeError"
+        );
+    }
+
+    #[test]
+    fn recall_is_off_for_a_headless_run_unless_the_switch_turns_it_on() {
+        use std::ffi::OsStr;
+        let off = |switch: Option<&str>, entry: Option<&str>| {
+            recall_off(switch.map(OsStr::new), entry.map(OsStr::new))
+        };
+        assert!(off(None, Some("sdk-cli")), "claude -p gets no recall");
+        assert!(off(None, Some("sdk-py")), "an SDK run gets no recall");
+        assert!(
+            !off(Some("1"), Some("sdk-cli")),
+            "SM_PROMPT_HOOK=1 turns it on"
+        );
+        assert!(
+            !off(None, Some("cli")),
+            "an interactive session keeps recall"
+        );
+        assert!(!off(None, Some("orca")));
+        assert!(!off(None, None), "no entrypoint: recall runs, as before");
+        assert!(
+            off(Some("0"), Some("cli")),
+            "SM_PROMPT_HOOK=0 is off, as before"
+        );
+        assert!(off(Some("0"), None));
+        assert!(
+            off(Some(""), Some("sdk-cli")),
+            "an empty switch is no switch"
         );
     }
 

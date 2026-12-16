@@ -57,6 +57,7 @@ impl Env {
             .env("HOME", self.dir.path())
             .env("SIMPLE_MEMORY_HOME", self.home())
             .env_remove("SM_PROMPT_HOOK")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .current_dir(self.dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -177,6 +178,39 @@ fn cli_hook_prints_valid_output_for_both_harnesses() {
 }
 
 #[test]
+fn a_headless_claude_run_calls_no_model_unless_the_switch_turns_it_on() {
+    let env = Env::new("");
+    let claude = env.fake_claude("R6");
+    std::fs::write(
+        env.home() + "/config.toml",
+        format!("{OFF}[prompt_hook]\nclaude_bin = \"{claude}\"\n"),
+    )
+    .unwrap();
+    env.put("R6 stays reverted: narrowing prune_stale() loses old catches");
+    let ran = format!("{}/claude-ran", env.dir.path().display());
+    let (code, out, _) = env.run(
+        &["hook", "prompt"],
+        &payload("is R6 reverted yet"),
+        &[("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")],
+    );
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(!Path::new(&ran).exists(), "claude -p: no Haiku call");
+    let (code, out, _) = env.run(
+        &["hook", "prompt"],
+        &payload("is R6 reverted yet"),
+        &[
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+            ("SM_PROMPT_HOOK", "1"),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("R6 stays reverted"),
+        "SM_PROMPT_HOOK=1 brings recall back: {out}"
+    );
+}
+
+#[test]
 fn run_prompt_hook_sm_prompt_hook_zero_calls_no_model() {
     // test_run_prompt_hook_off_switches, the SM_PROMPT_HOOK=0 half
     let env = Env::new("");
@@ -275,6 +309,7 @@ fn catch_up_child_holds_none_of_the_hooks_stdio() {
         .env("HOME", env.dir.path())
         .env("SIMPLE_MEMORY_HOME", env.home())
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .current_dir(env.dir.path())
         .stdin(OwnedFd::from(theirs))
         .stdout(Stdio::piped())

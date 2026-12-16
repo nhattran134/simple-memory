@@ -16,6 +16,7 @@ fn sm_stdin(home: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
         .env("SIMPLE_MEMORY_HOME", home)
         .env("SM_NO_UPDATE_CHECK", "1")
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

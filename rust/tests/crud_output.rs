@@ -224,6 +224,7 @@ fn hook_prompt(home: &Path, stdin: &str) -> (i32, String, String) {
         .env("HOME", home.parent().unwrap_or(home))
         .env("SIMPLE_MEMORY_HOME", home)
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
