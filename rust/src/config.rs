@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn roots_from_a_config_value_of_any_type() {
-        // Python 3.15.1: config.repo_roots(config.load_config(home)) for each `roots` below.
+        // Python 3.15.1's config.repo_roots for lists and non-lists; a non-string entry gets sm's own message.
         let got = |toml: &str| {
             let h = home_with(&format!("[repos]\nroots = {toml}\n"));
             match load_config_value(h.path().to_str()) {
