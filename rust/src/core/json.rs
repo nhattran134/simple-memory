@@ -369,16 +369,15 @@ pub fn json_py_str(v: &Value) -> String {
     }
 }
 
-/// Python-style type name for error messages on JSON values.
-pub fn json_type_name(v: &Value) -> &'static str {
+/// A JSON value's kind in plain words, for error messages a person reads.
+pub fn json_kind(v: &Value) -> &'static str {
     match v {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(n) if n.is_f64() && n.as_i64().is_none() && n.as_u64().is_none() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
     }
 }
 

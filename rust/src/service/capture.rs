@@ -15,7 +15,7 @@ use crate::config::{
     Aliases, aliases_val, db_path_for, home_dir_for, project_dir_repo, resolve_repo, roots_val,
 };
 use crate::core::item::{Item, epoch_to_as_of, new_item_id, parse_as_of_epoch, validate_as_of};
-use crate::core::json::{dumps_sorted_ascii, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{dumps_sorted_ascii, json_kind, json_truthy, loads_lenient};
 use crate::core::path::{
     ensure_dir, expand_tilde, file_name_str, fs_path, glob_pattern, path_mtime, path_stem,
     read_text_strict,
@@ -23,9 +23,9 @@ use crate::core::path::{
 use crate::core::redact::redact_text;
 use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
 use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
-use crate::error::{Base, SmError};
+use crate::error::{AtKey, Base, SmError};
 use crate::service::import_::{
-    cfg_get_val, float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name,
+    cfg_get_val, float_of_val, int_of_val, toml_kind, toml_py_str, toml_truthy,
 };
 use crate::sources::agy::{self, conversation_id, dispatched_ids, scan_agy};
 use crate::sources::omp::{self, scan_omp};
@@ -179,22 +179,20 @@ fn text_of(bytes: &[u8]) -> Result<String, SmError> {
 }
 
 /// The poll(2) timeout `selectors.PollSelector.select(timeout)` passes for a remaining time
-/// above 0: `math.ceil(timeout * 1e3)` ms (-1 for None), with the errors CPython 3.15.1 raises
-/// converting it.
+/// above 0: `math.ceil(timeout * 1e3)` ms (-1 for None). A timeout that is not a number, or too
+/// large for poll(2), is refused in plain words.
 fn poll_ms(remaining: Option<f64>) -> Result<libc::c_int, SmError> {
     let Some(t) = remaining else { return Ok(-1) };
     let ms = (t * 1e3).ceil();
     if ms.is_nan() {
-        return Err(SmError::value("cannot convert float NaN to integer"));
+        return Err(SmError::value("timeout is not a number"));
     }
     if ms.is_infinite() {
-        return Err(SmError::overflow(
-            "cannot convert float infinity to integer",
-        ));
+        return Err(SmError::overflow("timeout is too large"));
     }
     // PyTime_t counts i64 nanoseconds; poll(2) takes a C int of milliseconds.
     if ms > (i64::MAX / 1_000_000) as f64 {
-        return Err(SmError::overflow("timestamp out of range for C PyTime_t"));
+        return Err(SmError::overflow("timeout is too large"));
     }
     if ms > f64::from(libc::c_int::MAX) {
         return Err(SmError::overflow("timeout is too large"));
@@ -437,7 +435,7 @@ fn load_state(home: &Path) -> Result<Map<String, Value>, SmError> {
         other => Err(SmError::type_(format!(
             "{} holds {}, expected an object",
             path.display(),
-            json_type_name(&other)
+            json_kind(&other)
         ))),
     }
 }
@@ -480,7 +478,10 @@ fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmErr
         Value::Object(m) => Ok(m.get(key)),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", json_type_name(other)),
+            format!(
+                "found {} where an object with \"{key}\" belongs",
+                json_kind(other)
+            ),
         )),
     }
 }
@@ -1075,7 +1076,10 @@ fn toml_get_attr<'a>(v: &'a toml::Value, key: &str) -> Result<Option<&'a toml::V
         toml::Value::Table(t) => Ok(t.get(key)),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", toml_type_name(other)),
+            format!(
+                "found {} where a table with \"{key}\" belongs",
+                toml_kind(other)
+            ),
         )),
     }
 }
@@ -1101,18 +1105,25 @@ pub fn capture_sessions_val(
         ));
     }
     let clock = now.unwrap_or_else(crate::clock::now_epoch);
-    let newest = clock - float_of_val(cfg_get_val(cap_cfg, "idle_minutes")?)? * 60.0;
+    let newest = clock
+        - float_of_val(cfg_get_val(cap_cfg, "idle_minutes")?).at_key("capture", "idle_minutes")?
+            * 60.0;
     let days = match since_days {
         Some(d) => d,
-        None => float_of_val(cfg_get_val(cap_cfg, "since_days")?)?,
+        None => {
+            float_of_val(cfg_get_val(cap_cfg, "since_days")?).at_key("capture", "since_days")?
+        }
     };
     let oldest = clock - days * 86400.0;
     let cap = match limit {
         Some(l) => Some(l),
         None if dry_run => None,
-        None => Some(int_of_val(cfg_get_val(cap_cfg, "max_per_run")?)?),
+        None => Some(
+            int_of_val(cfg_get_val(cap_cfg, "max_per_run")?).at_key("capture", "max_per_run")?,
+        ),
     };
-    let min_prompts = int_of_val(cfg_get_val(cap_cfg, "min_prompts")?)?;
+    let min_prompts =
+        int_of_val(cfg_get_val(cap_cfg, "min_prompts")?).at_key("capture", "min_prompts")?;
     // live items for sessions in progress; a session busy past `max_active_hours` (0: never) is
     // judged as a quiet one would be, so a session that never pauses still gets its card
     let live = toml_get_attr(cap_cfg, "live")?.is_none_or(toml_truthy);
@@ -1198,7 +1209,8 @@ pub fn capture_sessions_val(
             }
             let sid = origin.session_id(&path);
             unreached.remove(&sid);
-            let chars = int_of_val(cfg_get_val(cap_cfg, "dialogue_chars")?)?;
+            let chars = int_of_val(cfg_get_val(cap_cfg, "dialogue_chars")?)
+                .at_key("capture", "dialogue_chars")?;
             let headless_run = origin == Origin::Agy && dispatched.contains(&sid);
             let judged = match state.get(&sid) {
                 Some(seen) => {
@@ -1291,7 +1303,8 @@ pub fn capture_sessions_val(
             let card = (|| {
                 let dialogue = scan.dialogue.join("\n\n");
                 let model = toml_py_str(cfg_get_val(cap_cfg, "model")?);
-                let timeout = float_of_val(cfg_get_val(cap_cfg, "timeout")?)?;
+                let timeout =
+                    float_of_val(cfg_get_val(cap_cfg, "timeout")?).at_key("capture", "timeout")?;
                 let bin_v = hook_cfg
                     .map(|h| toml_get_attr(h, "claude_bin"))
                     .transpose()?
@@ -1417,7 +1430,7 @@ mod tests {
         std::fs::write(state_path(home), "[]").unwrap();
         let e = load_state(home).unwrap_err().python_text();
         assert!(
-            e.starts_with("TypeError: ") && e.ends_with(" holds list, expected an object"),
+            e.starts_with("TypeError: ") && e.ends_with(" holds a list, expected an object"),
             "{e}"
         );
     }

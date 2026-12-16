@@ -7,13 +7,13 @@
 - `sm update` upgrades a pnpm install with `pnpm add -g`. An npm install still runs `npm install -g`.
 - `sm update` installs the exact version it found, such as `simple-memory@0.10.0`, not `simple-memory@latest`, since pnpm 12 resolves `@latest` to an older release until the newest one is older than its `minimumReleaseAge` (about a day).
 - The update notice the npm wrapper prints says only `Run: sm update`, which picks npm or pnpm. It no longer suggests `npm install -g simple-memory@latest`, which gave a pnpm user a second copy under npm.
-- A headless Claude Code run (`claude -p` or the SDK, `CLAUDE_CODE_ENTRYPOINT=sdk-...`) gets no prompt-hook recall, so judge and eval scripts no longer call Haiku on every prompt or open a backoff that turns the rewrite off for interactive sessions. Set `SM_PROMPT_HOOK=1` to keep recall for such a run.
+- A headless Claude Code run (`claude -p` or the SDK, `CLAUDE_CODE_ENTRYPOINT=sdk-...`) gets no prompt-hook recall and starts no background catch-up, so judge and eval scripts no longer call Haiku on every prompt or open a backoff that turns the rewrite off for interactive sessions. Set `SM_PROMPT_HOOK=1` to keep recall for such a run.
 - Each catchup.log row also names `caller_pid`, the process that started the run (for a catch-up the prompt hook starts, the harness that ran the hook), and `cwd`, so two runs that saw different files can be traced to their callers.
 
 ### Fixed
 
 - A `[repos] roots` entry that is not a string, such as `roots = [5]`, now gives `repos.roots holds 5, which is not a path; write each root in quotes, for example roots = ["~/Documents/GitHub"]`. It gave Python's `argument should be a str or an os.PathLike object ...`.
-- The other config and log errors that still used Python's wording now say in plain words what the value is and what was expected. For example `[prompt_hook] min_idf = []` gives `[] is not a number`, not `float() argument must be a string or a real number, not 'list'`, and `[automemory] root = 3` gives `3 is not a path; write the path in quotes`. Exit codes are the same.
+- The other config, log and transcript errors that used Python's wording now say in plain words what the value is and what was expected, and a config value of the wrong kind names its key. For example `[backup] keep = "x"` gives `[backup] keep: 'x' is not a whole number`, not `invalid literal for int() with base 10: 'x'`, and `[automemory] root = 3` gives `[automemory] root: 3 is not a path; write the path in quotes`. Exit codes are the same.
 
 ## 0.9.0
 

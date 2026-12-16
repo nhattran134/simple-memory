@@ -93,6 +93,34 @@ fn doctor_refuses_a_list_key_of_another_type() {
 }
 
 #[test]
+fn a_config_value_of_the_wrong_kind_names_its_key_and_value_in_plain_words() {
+    let cases = [
+        (
+            "[backup]\nkeep = []\n",
+            &["backup"][..],
+            "[backup] keep: [] is not a whole number",
+        ),
+        (
+            "[backup]\nkeep = \"x\"\n",
+            &["backup"][..],
+            "[backup] keep: 'x' is not a whole number",
+        ),
+        (
+            "[automemory]\nroot = 3\n",
+            &["doctor", "--imports"][..],
+            "[automemory] root: 3 is not a path; write the path in quotes",
+        ),
+    ];
+    for (toml, args, msg) in cases {
+        let (_d, home) = scratch();
+        write(&home.join("config.toml"), toml);
+        let (code, out, err) = sm(&home, args);
+        assert_eq!((code, out.as_str()), (1, ""), "{toml}");
+        assert_eq!(err, format!("error: {msg}\n"), "{toml}");
+    }
+}
+
+#[test]
 fn a_string_for_a_list_key_is_read_as_a_one_item_list_by_every_command() {
     let (d, home) = scratch();
     std::fs::create_dir_all(d.path().join(".claude/projects")).unwrap();

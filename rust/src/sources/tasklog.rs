@@ -842,7 +842,11 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
                         "commits holds true or false, which is not a commit id or a list of ids",
                     ));
                 }
-                _ => return Err(SmError::type_("commits value is not iterable")),
+                _ => {
+                    return Err(SmError::type_(
+                        "commits holds a value that is not a commit id or a list of ids",
+                    ));
+                }
             };
             let mut out = Vec::new();
             for c in ids.into_iter().filter(|c| yaml_truthy(c)) {

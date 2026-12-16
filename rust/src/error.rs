@@ -354,6 +354,21 @@ fn utf8_reason(bytes: &[u8], pos: usize, n: usize) -> &'static str {
     }
 }
 
+/// Names the config key a value came from in a conversion error, so the reader knows what to fix:
+/// `[backup] keep: [] is not a whole number`. The error class stays the same.
+pub trait AtKey<T> {
+    fn at_key(self, section: &str, key: &str) -> Result<T, SmError>;
+}
+
+impl<T> AtKey<T> for Result<T, SmError> {
+    fn at_key(self, section: &str, key: &str) -> Result<T, SmError> {
+        self.map_err(|mut e| {
+            e.msg = format!("[{section}] {key}: {}", e.msg);
+            e
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 
 use crate::core::item::{Item, check_stored_as_of, new_item_id, validate_as_of};
-use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{json_kind, json_py_str, json_truthy, loads_lenient};
 use crate::core::path::{
     expand_tilde, read_text_strict, resolve_path, rglob_suffix, sorted_pathbufs,
 };
@@ -28,8 +28,8 @@ fn coerce_str_or_list(val: Option<&Value>) -> Result<String, SmError> {
             .collect::<Vec<_>>()
             .join(" ")),
         Some(other) => Err(SmError::value(format!(
-            "Expected string or list of strings, got {}",
-            json_type_name(other)
+            "expected text or a list of text, got {}",
+            json_kind(other)
         ))),
     }
 }
@@ -264,11 +264,11 @@ mod tests {
             |over: &[(&str, &str)]| parse_proposal_line(&row(over)).unwrap_err().python_text();
         assert_eq!(
             text(&[("tags", "7")]),
-            "ValueError: Expected string or list of strings, got int"
+            "ValueError: expected text or a list of text, got a number"
         );
         assert_eq!(
             text(&[("refs", r#"{"a": 1}"#)]),
-            "ValueError: Expected string or list of strings, got dict"
+            "ValueError: expected text or a list of text, got an object"
         );
         assert_eq!(
             text(&[("supersedes", r#""s1""#)]),

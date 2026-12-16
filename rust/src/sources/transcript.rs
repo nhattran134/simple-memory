@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::core::item::parse_as_of_epoch;
-use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{json_kind, json_py_str, json_truthy, loads_lenient};
 use crate::core::path::{glob_pattern, path_stem, sorted_pathbufs};
 use crate::core::redact::redact_text;
 use crate::core::text::{char_slice, is_word};
@@ -168,24 +168,20 @@ fn str_or_empty(v: Option<&Value>) -> String {
     }
 }
 
-/// The TypeError of `value in <set or dict of str>` for a value with no hash.
-fn unhashable(v: &Value, as_what: &str) -> Option<SmError> {
-    matches!(v, Value::Array(_) | Value::Object(_)).then(|| {
-        let t = json_type_name(v);
-        SmError::type_(format!(
-            "cannot use '{t}' as {as_what} (unhashable type: '{t}')"
-        ))
-    })
+/// The TypeError for a list or object where the transcript must hold text (`field`).
+fn unhashable(v: &Value, field: &str) -> Option<SmError> {
+    matches!(v, Value::Array(_) | Value::Object(_))
+        .then(|| SmError::type_(format!("{field} is {}, not text", json_kind(v))))
 }
 
 fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmError> {
     match v {
         Value::Object(d) => Ok(d.get(key)),
         other => {
-            let tp = json_type_name(other);
+            let kind = json_kind(other);
             Err(SmError::from_python(
                 "AttributeError",
-                format!("'{tp}' object has no attribute 'get'"),
+                format!("found {kind} where an object with \"{key}\" belongs"),
             ))
         }
     }
@@ -194,7 +190,7 @@ fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmErr
 fn json_iterate(v: &Value) -> Result<Vec<Cow<'_, Value>>, SmError> {
     let not_iterable = |name: &str| {
         Err(SmError::type_(format!(
-            "message content is a {name}, not a list of blocks"
+            "message content is {name}, not a list of blocks"
         )))
     };
     match v {
@@ -207,7 +203,7 @@ fn json_iterate(v: &Value) -> Result<Vec<Cow<'_, Value>>, SmError> {
             .chars()
             .map(|c| Cow::Owned(Value::String(c.to_string())))
             .collect()),
-        other => not_iterable(json_type_name(other)),
+        other => not_iterable(json_kind(other)),
     }
 }
 
@@ -709,7 +705,7 @@ pub fn scan_transcript(
                     }
                     let id = match block.get("tool_use_id") {
                         Some(Value::String(s)) if pending_commits.contains_key(s) => s.clone(),
-                        Some(v) => match unhashable(v, "a set element") {
+                        Some(v) => match unhashable(v, "a tool_use_id") {
                             Some(e) => return Err(e),
                             None => continue,
                         },
@@ -791,7 +787,7 @@ pub fn scan_transcript(
                     } else if !later {
                         continue;
                     } else if let Some(name) = name {
-                        if let Some(e) = unhashable(name, "a dict key") {
+                        if let Some(e) = unhashable(name, "a tool name") {
                             return Err(e);
                         }
                         let Value::String(name) = name else {
@@ -1200,18 +1196,18 @@ mod tests {
                 "idlist.jsonl",
                 r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":["x"]}]}}"#
             ),
-            "TypeError: cannot use 'list' as a set element (unhashable type: 'list')"
+            "TypeError: a tool_use_id is a list, not text"
         );
         assert_eq!(
             err("msgstr.jsonl", r#"{"type":"user","message":"s"}"#),
-            "AttributeError: 'str' object has no attribute 'get'"
+            "AttributeError: found text where an object with \"content\" belongs"
         );
         assert_eq!(
             err(
                 "namelist.jsonl",
                 r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":["Bash"],"input":{}}]}}"#
             ),
-            "TypeError: cannot use 'list' as a dict key (unhashable type: 'list')"
+            "TypeError: a tool name is a list, not text"
         );
         let bad = write(
             d.path(),

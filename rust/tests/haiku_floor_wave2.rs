@@ -201,8 +201,8 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
         ("nan", "[prompt_hook] min_idf must be a finite number >= 0"),
         ("inf", "[prompt_hook] min_idf must be a finite number >= 0"),
         ("-inf", "[prompt_hook] min_idf must be a finite number >= 0"),
-        ("\"bad\"", "could not convert string to float"),
-        ("[]", "[] is not a number"),
+        ("\"bad\"", "[prompt_hook] min_idf: 'bad' is not a number"),
+        ("[]", "[prompt_hook] min_idf: [] is not a number"),
     ];
 
     for (raw, expected_msg) in bad_values {

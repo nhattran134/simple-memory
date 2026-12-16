@@ -1,6 +1,6 @@
 //! `service::capture::run_process` against CPython 3.15.1 `subprocess.run(..., capture_output=True,
 //! timeout=...)`. Each expected text is the uv interpreter's output for the same call (lane F6
-//! probes). Runtime files live under /tmp/sm-parity-f6-<pid>/.
+//! probes), except a timeout poll cannot take, which sm refuses in its own words. Runtime files live under /tmp/sm-parity-f6-<pid>/.
 
 use std::time::Instant;
 
@@ -135,7 +135,7 @@ fn check_on_a_non_zero_exit_prints_the_list_without_quotes() {
 }
 
 #[test]
-fn timeouts_poll_cannot_take_raise_as_python() {
+fn a_timeout_poll_cannot_take_is_refused_in_plain_words() {
     let t = |timeout: f64| {
         err_text(&Run {
             argv: argv(&["true"]),
@@ -144,22 +144,10 @@ fn timeouts_poll_cannot_take_raise_as_python() {
             ..Default::default()
         })
     };
-    assert_eq!(
-        t(f64::NAN),
-        "ValueError: cannot convert float NaN to integer"
-    );
-    assert_eq!(
-        t(f64::INFINITY),
-        "OverflowError: cannot convert float infinity to integer"
-    );
-    assert_eq!(
-        t(1e300),
-        "OverflowError: timestamp out of range for C PyTime_t"
-    );
-    assert_eq!(
-        t(9.3e9),
-        "OverflowError: timestamp out of range for C PyTime_t"
-    );
+    assert_eq!(t(f64::NAN), "ValueError: timeout is not a number");
+    assert_eq!(t(f64::INFINITY), "OverflowError: timeout is too large");
+    assert_eq!(t(1e300), "OverflowError: timeout is too large");
+    assert_eq!(t(9.3e9), "OverflowError: timeout is too large");
     assert_eq!(t(9.2e9), "OverflowError: timeout is too large");
     assert_eq!(t(2147484.0), "OverflowError: timeout is too large");
     assert_eq!(

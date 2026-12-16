@@ -18,7 +18,7 @@ use crate::core::json::dumps_spaced;
 use crate::core::path::{ensure_dir, file_name_str, glob_pattern, path_mtime, read_text_strict};
 use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, check_utf8, splitlines};
-use crate::error::SmError;
+use crate::error::{AtKey, SmError};
 use crate::service::backup::{backup_age_hours, run_backup_keep};
 use crate::service::capture::{Run, run_process};
 use crate::service::doctor::{
@@ -284,14 +284,15 @@ fn backup(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmErr
     }
     let age = backup_age_hours(Some(&h))?;
     if let Some(a) = age
-        && a < float_of_val(cfg2_val(cfg, "backup", "interval_hours")?)?
+        && a < float_of_val(cfg2_val(cfg, "backup", "interval_hours")?)
+            .at_key("backup", "interval_hours")?
     {
         return Ok(counts(&[("made", 0), ("deleted", 0)]));
     }
     if dry_run {
         return Ok(counts(&[("made", 1), ("deleted", 0)]));
     }
-    let keep = int_of_val(cfg2_val(cfg, "backup", "keep")?)?;
+    let keep = int_of_val(cfg2_val(cfg, "backup", "keep")?).at_key("backup", "keep")?;
     if keep < 1 {
         return Err(SmError::value(format!(
             "--keep must be at least 1, got {keep}"

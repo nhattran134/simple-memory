@@ -426,7 +426,7 @@ pub fn toml_key(key: &str) -> String {
     toml_key_json(key)
 }
 
-fn toml_type_name(v: &toml::Value) -> &'static str {
+fn toml_kind(v: &toml::Value) -> &'static str {
     match v {
         toml::Value::String(_) => "str",
         toml::Value::Integer(_) => "int",
@@ -481,7 +481,7 @@ pub fn config_toml_value(cfg: &toml::Value, commented: bool) -> Result<String, S
         return Err(SmError::new(
             Base::Other,
             "AttributeError",
-            format!("'{}' object has no attribute 'items'", toml_type_name(cfg)),
+            format!("the config is {}, not a table of sections", toml_kind(cfg)),
         ));
     };
     let mut lines: Vec<String> = Vec::new();
@@ -499,8 +499,8 @@ pub fn config_toml_value(cfg: &toml::Value, commented: bool) -> Result<String, S
                 Base::Other,
                 "AttributeError",
                 format!(
-                    "'{}' object has no attribute 'items'",
-                    toml_type_name(values)
+                    "config key {section} holds {}, not a [{section}] table",
+                    toml_kind(values)
                 ),
             ));
         };

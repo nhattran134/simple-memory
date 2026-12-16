@@ -5,13 +5,15 @@ use clap::ArgMatches;
 use crate::cli::CliOut;
 use crate::cli::args::opt_int_arg;
 use crate::config::{db_path_for, load_config_value};
-use crate::error::{Base, SmError};
+use crate::error::{AtKey, Base, SmError};
 use crate::service::backup::run_backup;
 use crate::service::import_::{cfg2_val, int_of_val};
 
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let keep = match opt_int_arg(m, "keep") {
-        None => int_of_val(cfg2_val(&load_config_value(None)?, "backup", "keep")?)?.to_string(),
+        None => int_of_val(cfg2_val(&load_config_value(None)?, "backup", "keep")?)
+            .at_key("backup", "keep")?
+            .to_string(),
         Some(k) => k.text.clone(),
     };
     let res = match run_backup(&keep, None) {

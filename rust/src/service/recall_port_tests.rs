@@ -2214,18 +2214,13 @@ fn hook_rewrite_timeout_never_passes_the_hook_budget() {
 #[test]
 fn a_nan_timeout_in_the_config_reaches_the_runner_and_raises_with_no_log_row_or_backoff() {
     // Python `min(cfg, deadline - time.monotonic())` keeps a NaN `cfg` (nan < x is False), and
-    // `subprocess.run(timeout=nan)` then raises
-    // ValueError: cannot convert float NaN to integer (probed with Python 3.14.6: `min(nan, 11.0)`
-    // is nan, `int(float("nan"))` gives that text). The hook catches no ValueError, so it logs
-    // no row and writes no backoff. The real runner plays `true` as the model binary.
+    // the runner then refuses the timeout with a ValueError. The hook catches no ValueError, so it
+    // logs no row and writes no backoff. The real runner plays `true` as the model binary.
     let h = py_home();
     set_config(&h, "[prompt_hook]\ntimeout = nan\nclaude_bin = \"true\"\n");
     let payload = pl(json!({"prompt": "does R6 revert still", "cwd": "/nonexistent-sm-r2"}));
     let err = run_prompt_hook_json(&payload, false, Some(&h.path), &subprocess_run).unwrap_err();
-    assert_eq!(
-        err.python_text(),
-        "ValueError: cannot convert float NaN to integer"
-    );
+    assert_eq!(err.python_text(), "ValueError: timeout is not a number");
     assert!(!std::path::Path::new(&h.file("hook.log")).exists());
     assert!(!std::path::Path::new(&backoff_file(&h)).exists());
 }

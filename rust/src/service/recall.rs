@@ -30,11 +30,11 @@ use crate::core::redact::redact_text;
 use crate::core::terms::{quote_fts_term, stands_as_word, word_runs};
 use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, format_float, is_word, splitlines};
-use crate::error::{Base, SmError};
+use crate::error::{AtKey, Base, SmError};
 #[cfg(test)]
 use crate::service::capture::timeout_expired;
 use crate::service::capture::{Completed, Run, run_process};
-use crate::service::import_::{float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name};
+use crate::service::import_::{float_of_val, int_of_val, toml_kind, toml_py_str, toml_truthy};
 use crate::service::query::{
     LocalFound, QueryArgs, StrList, default_bias_from_cfg, prefix_overlaps, resolve_scope_biases,
     run_local_query, run_query, scope_df,
@@ -112,10 +112,7 @@ fn project_items(projects: &toml::Value) -> Result<Vec<(String, String)>, SmErro
         other if !toml_truthy(other) => Ok(Vec::new()),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!(
-                "'{}' object has no attribute 'items'",
-                toml_type_name(other)
-            ),
+            format!("prompt_hook.projects holds {other}, which is not a table of project codes"),
         )),
     }
 }
@@ -130,8 +127,8 @@ fn project_codes(projects: &toml::Value) -> Result<Vec<String>, SmError> {
             .map(|c| match c {
                 toml::Value::String(s) => Ok(s.clone()),
                 other => Err(SmError::type_(format!(
-                    "expected str, got {}",
-                    toml_type_name(other)
+                    "a project code in prompt_hook.projects is {}, not text",
+                    toml_kind(other)
                 ))),
             })
             .collect(),
@@ -1219,7 +1216,7 @@ fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Resu
     let stamp = home.join("hook").join("catchup.stamp");
     if let Some(mtime) = st_mtime(&stamp)? {
         let minutes = match cfg.and_then(|c| c.get("interval_minutes")) {
-            Some(v) if toml_truthy(v) => float_of_val(v)?,
+            Some(v) if toml_truthy(v) => float_of_val(v).at_key("catch_up", "interval_minutes")?,
             _ => 10.0,
         };
         if clock::now_epoch() - mtime < minutes * 60.0 {
@@ -1362,7 +1359,7 @@ pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
         None => Ok(DEFAULT_HAIKU_MIN_IDF),
         Some(toml::Value::Boolean(_)) => Err(SmError::value(ERR)),
         Some(v) => {
-            let x = float_of_val(v)?;
+            let x = float_of_val(v).at_key("prompt_hook", "min_idf")?;
             if !x.is_finite() || x < 0.0 {
                 Err(SmError::value(ERR))
             } else {
@@ -1675,7 +1672,7 @@ pub fn run_prompt_hook_json(
     };
     let deadline = started + Duration::from_secs_f64(HOOK_BUDGET_S);
     let limit = match hook_cfg.get("limit") {
-        Some(v) if toml_truthy(v) => int_of_val(v)?,
+        Some(v) if toml_truthy(v) => int_of_val(v).at_key("prompt_hook", "limit")?,
         _ => 4,
     };
     let injected: std::collections::HashSet<String> = session
@@ -1802,7 +1799,7 @@ pub fn run_prompt_hook_json(
     }
     let system = build_rewrite_prompt(&projects)?;
     let cfg_timeout = match timeout_val {
-        Some(v) => float_of_val(v)?,
+        Some(v) => float_of_val(v).at_key("prompt_hook", "timeout")?,
         None => 8.0,
     };
     let min_idf = haiku_min_idf(hook_cfg)?;

@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
 use crate::config::{db_path_for, home_dir_for, load_config_value, scope_matchers, scopes_val};
-use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{json_kind, json_py_str, json_truthy, loads_lenient};
 use crate::core::path::read_text_replace;
 use crate::core::text::{format_float, round_ndigits, splitlines};
 use crate::error::SmError;
@@ -341,7 +341,10 @@ fn catch_up(home: &Path, since: i64) -> Result<CatchUp, SmError> {
         let Value::Object(items) = p else {
             return Err(SmError::from_python(
                 "AttributeError",
-                format!("'{}' object has no attribute 'items'", json_type_name(p)),
+                format!(
+                    "catchup.log: a row's parts is {}, not an object",
+                    json_kind(p)
+                ),
             ));
         };
         for (name, part) in items {
