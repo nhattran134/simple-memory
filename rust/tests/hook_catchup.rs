@@ -255,6 +255,26 @@ fn catch_up_starts_detached_only_when_the_stamp_is_missing_or_old() {
 }
 
 #[test]
+fn a_catch_up_the_hook_starts_names_the_harness_that_ran_the_hook() {
+    // This test process plays the harness: the hook is its child, so the catch-up row must name
+    // this process, not the hook (gone by then) or the detached catch-up's own parent.
+    let env = Env::new("[prompt_hook]\n");
+    env.run(
+        &["hook", "prompt"],
+        &payload("ok"),
+        &[("SM_CATCHUP_CALLER", "")],
+    );
+    env.wait_for_children(1);
+    let log = std::fs::read_to_string(format!("{}/catchup.log", env.home())).unwrap();
+    let row: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        row["caller_pid"],
+        serde_json::json!(std::process::id()),
+        "{row}"
+    );
+}
+
+#[test]
 fn catch_up_interval_comes_from_config() {
     // test_catch_up_interval_comes_from_config. The hook touches the stamp before every start,
     // so the stamp mtime shows a start.
