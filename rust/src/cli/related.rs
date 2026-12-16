@@ -8,6 +8,7 @@ use crate::cli::query::{HEADER_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs};
 use crate::core::item::Item;
 use crate::core::json::dumps_spaced;
 use crate::core::rank::clip;
+use crate::core::text::collapse_ws;
 use crate::error::SmError;
 use crate::service::query::{item_text, item_tokens};
 use crate::service::related::{Related, related_json, run_related};
@@ -20,11 +21,7 @@ pub fn format_related(target: &Item, related: &[Related], skipped: &[String], fm
     if fmt == "json" {
         return dumps_spaced(&related_json(target, related, skipped));
     }
-    let joined_title = target
-        .title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let joined_title = collapse_ws(&target.title);
     let title = super::take_chars(&joined_title, HOOK_TITLE_CHARS).to_string();
     let mut lines = vec![format!(
         "related to [{}] {} {} {}: {title}",

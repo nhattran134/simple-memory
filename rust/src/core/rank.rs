@@ -7,6 +7,7 @@ use crate::core::item::{Item, parse_as_of_epoch};
 use crate::core::refs::{RefsArg, extract_refs, split_refs};
 use crate::core::tags::{VALID_KINDS, VALID_TAGS};
 use crate::core::terms::{folded_words, search_word_literal, stands_as_word, word_runs};
+use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, quote_str, round_ndigits};
 use crate::error::SmError;
 
@@ -257,12 +258,6 @@ fn terms_held(item: &Item, terms: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `_norm_ws(text)` = `re.sub(r"\s+", " ", text.strip())`: after strip every whitespace run is
-/// inside, so this is `" ".join(text.split())`.
-fn norm_ws(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Python `max(0.0, x)`: x only when it is greater, so nan gives 0.0.
 fn max0(x: f64) -> f64 {
     if x > 0.0 { x } else { 0.0 }
@@ -344,7 +339,7 @@ pub fn score_candidates(
         .filter(|r| !r.is_empty())
         .map(|r| fold(Some(r)))
         .collect();
-    let q_clean = norm_ws(query);
+    let q_clean = collapse_ws(query);
     if !q_clean.is_empty() && !q_clean.contains(' ') {
         q_ref_folded.insert(fold(Some(&q_clean)));
     }
@@ -402,7 +397,7 @@ pub fn score_candidates(
             (hits, distinct.len())
         };
 
-        let raw_fields = norm_ws(&format!(
+        let raw_fields = collapse_ws(&format!(
             "{} {} {} {}",
             item.refs, item.title, item.tags, item.body
         ))

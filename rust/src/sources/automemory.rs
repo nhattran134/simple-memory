@@ -14,6 +14,7 @@ use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, v
 use crate::core::path::{file_name_str, glob_pattern, path_mtime, path_stem, sorted_pathbufs};
 use crate::core::refs::item_refs;
 use crate::core::tags::VALID_TAGS;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 use crate::sources::TextLines;
 use crate::sources::tasklog::{load_yaml_single, read_utf8_strict, yaml_to_str, yaml11_timestamp};
@@ -193,10 +194,7 @@ fn text_of(value: Option<&YamlOwned>) -> String {
         None | Some(YamlOwned::Value(ScalarOwned::Null)) | Some(YamlOwned::BadValue) => {
             String::new()
         }
-        Some(v) => yaml_to_str(v)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
+        Some(v) => collapse_ws(&yaml_to_str(v)),
     }
 }
 

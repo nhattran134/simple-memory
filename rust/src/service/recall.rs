@@ -28,6 +28,7 @@ use crate::core::path::{
 use crate::core::rank::{is_hint_term, query_terms};
 use crate::core::redact::redact_text;
 use crate::core::terms::{quote_fts_term, stands_as_word, word_runs};
+use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, format_float, is_word, splitlines};
 use crate::error::{Base, SmError};
 #[cfg(test)]
@@ -180,11 +181,7 @@ static REDACTED_MARK_RE: LazyLock<Regex> =
 /// The text with each secret cut as the store cuts it on write, and no marker left to become a
 /// search term: both the model's query and the local path's prompt go through it.
 pub fn redact_query(text: &str) -> String {
-    REDACTED_MARK_RE
-        .replace_all(&redact_text(text, None, None), " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    collapse_ws(&REDACTED_MARK_RE.replace_all(&redact_text(text, None, None), " "))
 }
 
 /// `<pasted_content\b[^>]*>(.*?)(?:</pasted_content\b[^>]*>|\z)` with DOTALL.
@@ -224,11 +221,7 @@ pub fn rewrite_input(prompt: &str) -> String {
     if pasted.is_empty() {
         return head_and_tail(prompt, max);
     }
-    let stripped_owner = PASTED_RE
-        .replace_all(prompt, " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let stripped_owner = collapse_ws(&PASTED_RE.replace_all(prompt, " "));
     let owner = head_and_tail(&stripped_owner, max);
     let joined = pasted.join("\n\n");
     if owner.is_empty() {
@@ -1259,7 +1252,7 @@ fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Resu
         Err(e) if e.is(Base::Os) || e.is(Base::Value) => {
             let mut row = Row::new();
             row.insert("harness".into(), json!(harness));
-            let collapsed = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let collapsed = collapse_ws(&e.msg);
             row.insert(
                 "catch_up_error".into(),
                 json!(char_slice(&collapsed, None, Some(200))),
@@ -1334,7 +1327,7 @@ pub fn catch_up_failure_line(home: &Path) -> Result<String, SmError> {
         .first()
         .cloned()
         .unwrap_or_else(|| "no error text".into());
-    let error = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    let error = collapse_ws(&first);
     let error = if error.contains(crate::service::doctor::FIX_ENTRY) {
         error
     } else {
@@ -1683,6 +1676,15 @@ pub fn run_prompt_hook_json(
         .as_ref()
         .map(|x| x.injected.iter().cloned().collect())
         .unwrap_or_default();
+    // (ids shown earlier this session, which are dropped; the items to show): this session's own
+    // live item is never shown
+    let split_injected = |fetched: Vec<Item>| -> (Vec<String>, Vec<Item>) {
+        let (shown, fresh): (Vec<Item>, Vec<Item>) = fetched
+            .into_iter()
+            .partition(|it| injected.contains(&it.id));
+        let kept = fresh.into_iter().filter(|it| !is_own_live(it)).collect();
+        (shown.into_iter().map(|it| it.id).collect(), kept)
+    };
     // the rows the search fetches past `limit`, as they are dropped after it: the injected ones
     // and this session's own live item. A store read, so it is timed with the search.
     let skipped = || {
@@ -1730,10 +1732,7 @@ pub fn run_prompt_hook_json(
                 let text = if ran_out(&e) {
                     give_up().to_string()
                 } else {
-                    let collapsed = format!("{}: {}", e.class, e.msg)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let collapsed = collapse_ws(&format!("{}: {}", e.class, e.msg));
                     char_slice(&collapsed, None, Some(200)).to_string()
                 };
                 row.insert("local_error".into(), json!(text));
@@ -1762,15 +1761,7 @@ pub fn run_prompt_hook_json(
                     }
                     None => query,
                 };
-                let dropped = fetched
-                    .iter()
-                    .filter(|it| injected.contains(&it.id))
-                    .map(|it| it.id.clone())
-                    .collect();
-                let kept: Vec<Item> = fetched
-                    .into_iter()
-                    .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
-                    .collect();
+                let (dropped, kept) = split_injected(fetched);
                 finish(
                     row,
                     notices,
@@ -1840,7 +1831,7 @@ pub fn run_prompt_hook_json(
             let error = if timed_out {
                 format!("rewrite timed out after {} s", format_float(timeout))
             } else {
-                let collapsed = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                let collapsed = collapse_ws(&e.msg);
                 char_slice(&collapsed, None, Some(200)).to_string()
             };
             row.insert("error".into(), json!(error));
@@ -1929,15 +1920,7 @@ pub fn run_prompt_hook_json(
     if !floor_dropped.is_empty() {
         row.insert("floor_dropped".into(), json!(floor_dropped));
     }
-    let dropped = fetched
-        .iter()
-        .filter(|it| injected.contains(&it.id))
-        .map(|it| it.id.clone())
-        .collect();
-    let kept: Vec<Item> = fetched
-        .into_iter()
-        .filter(|it| !injected.contains(&it.id) && !is_own_live(it))
-        .collect();
+    let (dropped, kept) = split_injected(fetched);
     finish(
         &mut row,
         &notices,

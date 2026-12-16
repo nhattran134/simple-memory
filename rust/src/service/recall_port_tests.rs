@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use serde_json::{Value as Json, json};
 
 use super::*;
+use crate::core::text::collapse_ws;
 use crate::service::capture::{Run, run_process};
 use crate::service::put::{PutArgs, run_put};
 use crate::store::connect::connect;
@@ -2272,7 +2273,7 @@ fn a_store_error_that_is_no_lock_in_the_local_path_writes_local_error() {
         h.file("memory.db")
     );
     // hook.log keeps the first 200 chars of the error, as run_prompt_hook does
-    let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_ws(&full);
     assert_eq!(
         local_row(&h)["local_error"],
         char_slice(&collapsed, None, Some(200))

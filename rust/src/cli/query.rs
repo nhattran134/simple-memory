@@ -11,6 +11,7 @@ use crate::core::item::Item;
 use crate::core::json::dumps_spaced;
 use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
+use crate::core::text::collapse_ws;
 use crate::error::SmError;
 use crate::service::query::{
     Lookup, QueryArgs, StrList, item_text, item_tokens, lookup_json, narrowing_flags, next_cmds,
@@ -460,10 +461,7 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
 
 /// One brief line: id, rank, repo, kind, tag, date, tokens and status, then the clipped title.
 pub fn brief_line(it: &Item, rank: i128) -> String {
-    let title = clip(
-        &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        HOOK_TITLE_CHARS,
-    );
+    let title = clip(&collapse_ws(&it.title), HOOK_TITLE_CHARS);
     let marker = status_marker(it).map_or_else(String::new, |m| format!(" [{m}]"));
     format!(
         "[{}] #{rank} {} {} {} {} ~{} tok{marker}: {title}",

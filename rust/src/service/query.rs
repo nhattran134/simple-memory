@@ -20,6 +20,7 @@ use crate::core::rank::{
 use crate::core::refs::{RefsArg, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
 use crate::core::terms::quote_fts_term;
+use crate::core::text::collapse_ws;
 use crate::core::text::{format_float, is_word};
 use crate::error::SmError;
 use crate::service::recall::{HAIKU_FLOOR_MIN_SCOPE, is_stopword};
@@ -889,19 +890,13 @@ pub fn item_tokens(it: &Item) -> i64 {
 /// The title says nothing the body does not: it is empty, or the body starts with it, both on
 /// one line with each whitespace run as one space.
 pub fn title_in_body(it: &Item) -> bool {
-    let title = it.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    title.is_empty()
-        || it
-            .body
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .starts_with(&title)
+    let title = collapse_ws(&it.title);
+    title.is_empty() || collapse_ws(&it.body).starts_with(&title)
 }
 
 /// `item_text`: title and body on one line; no title when the body starts with it.
 pub fn item_text(it: &Item) -> String {
-    let body_one_line = it.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body_one_line = collapse_ws(&it.body);
     if title_in_body(it) {
         return body_one_line;
     }

@@ -13,6 +13,7 @@ use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, v
 use crate::core::path::sorted_pathbufs;
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 use crate::sources::{PathScan, file_error, parse_each_paths};
 
@@ -769,7 +770,7 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     let data = match load_yaml_single(&text) {
         Ok(v) => v,
         Err(msg) => {
-            let msg = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let msg = collapse_ws(&msg);
             return Err(SmError::value(format!("Malformed YAML: {msg}")));
         }
     };

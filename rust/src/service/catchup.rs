@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{aliases_val, db_path_for, home_dir_for, load_config_value};
 use crate::core::json::dumps_spaced;
 use crate::core::path::{ensure_dir, file_name_str, glob_pattern, path_mtime, read_text_strict};
+use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, check_utf8, splitlines};
 use crate::error::SmError;
 use crate::service::backup::{backup_age_hours, run_backup_keep};
@@ -468,7 +469,7 @@ pub fn run_catchup(home: Option<&str>) -> Result<Option<CatchupRow>, SmError> {
                 Ok(c) => (c, None),
                 Err(e) => {
                     row.ok = false;
-                    let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let msg = collapse_ws(&e.msg);
                     let shown = if is_missing_entry(&e) {
                         msg
                     } else {

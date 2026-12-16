@@ -15,6 +15,7 @@ use crate::core::tags::{
     LEGACY_NA_TAG, RETIRED_TAG_PREFIX, append_tag, has_retired_tag, strip_retired_tags,
     validate_kind, validate_tag,
 };
+use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, check_utf8, splitlines};
 use crate::error::{Base, SmError};
 use crate::store::connect::{execute, transaction};
@@ -1066,13 +1067,9 @@ pub fn retire_item(conn: &Connection, item_id: &str) -> Result<i64, SmError> {
 /// then each comma becomes `;` (the reason is stored in the comma-separated tags); empty becomes
 /// `"manual"`.
 pub(crate) fn normalize_retire_reason(reason: &str) -> String {
-    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_ws(reason);
     let redacted = redact_text(&collapsed, None, None);
-    let clean = redacted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(',', ";");
+    let clean = collapse_ws(&redacted).replace(',', ";");
     if clean.is_empty() {
         "manual".to_string()
     } else {

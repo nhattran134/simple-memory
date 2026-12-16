@@ -17,6 +17,7 @@ use crate::core::path::{
 use crate::core::redact::redact_for_store;
 use crate::core::tags::has_retired_tag;
 use crate::core::text::char_slice;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 use crate::service::backup::auto_backups;
 use crate::service::import_::{
@@ -220,7 +221,7 @@ fn sorted_unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// A task log or handoff the parser refused, as doctor lists it: an error raised while reading,
 /// parsing or converting one file is that file's problem, never the end of the scan.
 fn unreadable_row(f: &Path, e: &SmError) -> String {
-    let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let msg = collapse_ws(&e.msg);
     format!("{}: {}", f.display(), char_slice(&msg, None, Some(160)))
 }
 

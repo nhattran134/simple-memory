@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use crate::cli::CliOut;
 use crate::cli::args::{bool_arg, int_arg};
 use crate::config::home_dir_for;
+use crate::core::text::collapse_ws;
 use crate::error::SmError;
 use crate::service::catchup::{LOCK_HELD_MESSAGE, catchup_lock_path};
 use crate::service::upkeep::{Report, STALE_DAYS, run_report, run_upkeep};
@@ -52,14 +53,8 @@ pub fn print_upkeep_report(rep: &Report, limit: i64, out: &mut CliOut) -> Result
     let take = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
     for pr in rep.pairs.iter().take(take) {
         out.print(&format!("pair {:.3} {} {}", pr.score, pr.a, pr.b))?;
-        out.print(&format!(
-            "  a: {}",
-            pr.title_a.split_whitespace().collect::<Vec<_>>().join(" ")
-        ))?;
-        out.print(&format!(
-            "  b: {}",
-            pr.title_b.split_whitespace().collect::<Vec<_>>().join(" ")
-        ))?;
+        out.print(&format!("  a: {}", collapse_ws(&pr.title_a)))?;
+        out.print(&format!("  b: {}", collapse_ws(&pr.title_b)))?;
     }
     let mut by_repo: IndexMap<&str, i64> = IndexMap::new();
     for r in &rep.stale {
@@ -79,7 +74,7 @@ pub fn print_upkeep_report(rep: &Report, limit: i64, out: &mut CliOut) -> Result
                 r.id,
                 r.tag,
                 super::take_chars(&r.as_of, 10),
-                r.title.split_whitespace().collect::<Vec<_>>().join(" ")
+                collapse_ws(&r.title)
             ))?;
         }
     }

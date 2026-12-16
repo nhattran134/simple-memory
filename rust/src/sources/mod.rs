@@ -10,6 +10,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use crate::core::item::Item;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 
 /// An error raised while reading, parsing or converting the source file `path`, for an import of
@@ -48,11 +49,7 @@ pub(crate) fn parse_each_paths(
             Ok(item) => parsed.push((f, item)),
             Err(e) => {
                 let f_str = f.to_string_lossy();
-                let msg = file_error(&f_str, e)
-                    .msg
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let msg = collapse_ws(&file_error(&f_str, e).msg);
                 skipped.push(if msg.starts_with(f_str.as_ref()) {
                     msg
                 } else {

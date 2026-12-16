@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::core::fold::fold;
+use crate::core::text::collapse_ws;
 use crate::core::text::is_word;
 
 pub const COSINE_THRESHOLD: f64 = 0.8;
@@ -25,7 +26,7 @@ pub fn normalize_title(title: Option<&str>) -> String {
             }
         })
         .collect();
-    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_ws(&spaced)
 }
 
 /// `title_tokens(title)`.

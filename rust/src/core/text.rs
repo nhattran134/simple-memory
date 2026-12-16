@@ -31,6 +31,11 @@ pub fn check_utf8(s: &str) -> Result<Vec<u8>, SmError> {
 }
 
 /// Word character matching Rust std Unicode alphanumeric plus `_`.
+/// Every whitespace run becomes one space and the ends are trimmed: Python's `" ".join(s.split())`.
+pub fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }

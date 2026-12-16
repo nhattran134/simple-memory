@@ -15,6 +15,7 @@ use crate::core::injection::instruction_phrase;
 use crate::core::item::Item;
 use crate::core::json::{dumps_spaced, loads_lenient};
 use crate::core::rank::clip;
+use crate::core::text::collapse_ws;
 use crate::error::SmError;
 use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};
 
@@ -22,10 +23,7 @@ use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};
 pub fn format_recall_lines(items: &[Item]) -> String {
     let mut lines = Vec::new();
     for it in items {
-        let title = clip(
-            &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
-            HOOK_TITLE_CHARS,
-        );
+        let title = clip(&collapse_ws(&it.title), HOOK_TITLE_CHARS);
         let refs = refs_without_source(it);
         let refs_part = if refs.is_empty() {
             String::new()
@@ -130,7 +128,7 @@ pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
         match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
             Ok(c) => c,
             Err(e) => {
-                let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                let msg = collapse_ws(&e.msg);
                 // A config.toml that does not load turns recall off: say so where the agent reads.
                 if load_config_value(None).err().as_ref() == Some(&e) {
                     out.eprint(&format!("sm hook: {msg}"))?;
