@@ -1,17 +1,18 @@
 # simple-memory (`sm`)
 
-![A flock of paper cranes folded from ruled index cards rises over a sea of scale-pattern waves; one crane is aqua. Beside it, the line "memory db that can't be forgotten."](assets/banner.jpg)
+![A flock of paper cranes folded from ruled index cards rises over a sea of scale-pattern waves; one crane is aqua. Beside it, the line "memory db that can't be forgotten."](docs/assets/banner.jpg)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)](rust/rust-toolchain.toml)
-[![SQLite + FTS5](https://img.shields.io/badge/SQLite-FTS5%20bundled-003B57.svg)](DESIGN.md)
+[![SQLite + FTS5](https://img.shields.io/badge/SQLite-FTS5%20bundled-003B57.svg)](docs/DESIGN.md)
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%202026--07--28-10a37f.svg)](#mcp-server-sm-mcp)
+[![Changelog](https://img.shields.io/badge/changelog-docs%2FCHANGELOG.md-informational.svg)](docs/CHANGELOG.md)
 
 A single-binary SQLite + FTS5 memory store, prompt hook, and MCP server for coding agents.
 
 Store verified facts and architectural decisions from the shell with no embeddings or background daemons. Inject matching context automatically via prompt hooks in Claude Code and `agy` (Antigravity CLI), or query and write on demand from any MCP client.
 
-![How Simple Memory works](assets/flow.svg)
+![How Simple Memory works](docs/assets/flow.svg)
 
 ## Why simple-memory
 
@@ -191,7 +192,7 @@ Speaks JSON-RPC 2.0 over stdio (`MCP 2026-07-28` stateless metadata and `2024-11
 
 Both prompt-hook recall (`sm hook prompt`) and explicit lookup (`sm query` / `sm mcp`) converge on the same SQL filter, FTS5 + ref candidate pool, and rank/bias gate:
 
-![Ontology and retrieval gate](assets/ontology.svg)
+![Ontology and retrieval gate](docs/assets/ontology.svg)
 
 - **Hard scope filter (`--in`)**: `sm query "auth timeout" --in acme/globex` searches across all repos and keeps only items matching `acme/globex` or its descendants.
 - **Soft scope bias (`--bias scope:<path>`)**: `sm query "auth timeout" --bias scope:acme/globex` (or MCP `memory_query` `bias`, or `[query] default_bias`) keeps the normal repo result set, widens the FTS candidate pool to `100`, and adds `+0.3` (`BIAS_BOOST`) per matched scope without overriding exact `ref_hits`, `phrase`, or `accent` matches (reported as `why=...,bias:scope:acme/globex`). When `--bias` contains only `scope:<path>` tokens, they merge additively on top of `[query] default_bias` so durable kind, tag, and recency boosts stay active; pass `relevance` or another explicit kind/tag token (such as `--bias relevance,scope:acme/globex`) to replace the defaults. Stack parent and child paths (`--bias scope:acme,scope:acme/globex`) for hierarchical specificity.

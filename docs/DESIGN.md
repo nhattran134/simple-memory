@@ -1,4 +1,4 @@
-# Simple Memory architecture (`DESIGN.md`)
+# Simple Memory architecture (`docs/DESIGN.md`)
 
 `simple-memory` (`sm`) is a single-binary Rust CLI (`rust/`, built with Rust `1.99.1` and bundled SQLite) designed to balance three costs for coding-agent memory: fast capture, predictable lexical ranking, and zero-daemon maintenance.
 
