@@ -12,7 +12,7 @@
 
 ## Storage and dual FTS5 indexes
 
-All state lives in `$SIMPLE_MEMORY_HOME/memory.db` (default `~/.simple-memory/memory.db`) in SQLite WAL mode with `foreign_keys = ON`. Schema migrations `rust/migrations/0001_init.sql`, `0002_indexes.sql` and `0003_dedupe_per_file.sql` (versioned via `PRAGMA user_version = 3`) create `items`, dual FTS5 tables, triggers, and secondary indexes on `(status, repo)`, `source`, and partial `superseded_by WHERE superseded_by IS NOT NULL`:
+All state lives in `$SIMPLE_MEMORY_HOME/memory.db` (default `~/.simple-memory/memory.db`) in SQLite WAL mode with `foreign_keys = ON`. Schema migrations `rust/migrations/0001_init.sql`, `0002_indexes.sql`, `0003_dedupe_per_file.sql` and `0004_items_raw_external_content.sql` (versioned via `PRAGMA user_version = 4`) create `items`, dual FTS5 tables, triggers, and secondary indexes on `(status, repo)`, `source`, and partial `superseded_by WHERE superseded_by IS NOT NULL`:
 
 ```sql
 CREATE TABLE items (
@@ -41,7 +41,7 @@ CREATE UNIQUE INDEX items_dedupe ON items(repo, content_hash,
 SQLite `INSERT`/`UPDATE`/`DELETE` triggers keep two FTS5 virtual tables synchronized inside every write transaction:
 
 1. `items_fold` (`tokenize='unicode61'`): indexes output of deterministic SQL function `sm_fold` (replaces `Đ`/`đ` -> `d`, decomposes NFD, strips combining marks) across `refs`, `title`, `tags`, `body`. Ensures `dorde` matches `Đorđe` and `cafe` matches `café`.
-2. `items_raw` (`tokenize='unicode61 remove_diacritics 0'`): preserves diacritics on `title` and `body` so accented queries rank exact-accent hits higher without using a stemmer (`porter` is avoided because it conflates distinct words across non-English text; 4+ ASCII letter words use FTS prefix terms `"word"*` instead).
+2. `items_raw` (`tokenize='unicode61 remove_diacritics 0'`, `content='items'`): an index only, which reads `title` and `body` from `items`; preserves diacritics on both so accented queries rank exact-accent hits higher without using a stemmer (`porter` is avoided because it conflates distinct words across non-English text; 4+ ASCII letter words use FTS prefix terms `"word"*` instead).
 
 ## Ontology and retrieval gate
 
@@ -84,7 +84,8 @@ rust/
 ├── migrations/
 │   ├── 0001_init.sql            SQLite tables, FTS5 indexes, triggers
 │   ├── 0002_indexes.sql         B-tree indexes on (status, repo), source, partial superseded_by
-│   └── 0003_dedupe_per_file.sql items_dedupe also keys task log and handoff items, amended or not, by source
+│   ├── 0003_dedupe_per_file.sql items_dedupe also keys task log and handoff items, amended or not, by source
+│   └── 0004_items_raw_external_content.sql items_raw indexes items in place instead of keeping its own copy
 ├── src/
 │   ├── core/                    pure domain logic: fold, refs, terms (stands_as_word), rank, tags, item, redact, dedup; json (serde_json with Python's spacing and float repr), text and path helpers
 │   ├── store/                   all SQLite queries: connect, items, search, related, stats, transfer, upkeep

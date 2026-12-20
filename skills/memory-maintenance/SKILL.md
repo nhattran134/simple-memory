@@ -72,19 +72,18 @@ con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 con.execute("VACUUM")
 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 ic = con.execute("PRAGMA integrity_check").fetchone()[0]
-total, matched = con.execute("""
-    SELECT (SELECT count(*) FROM items),
-           (SELECT count(*) FROM items i JOIN items_raw r ON r.rowid = i.rowid
-            WHERE r.title = i.title AND r.body = i.body)
-""").fetchone()
+try:
+    # items_raw reads title/body from items; rank 1 compares its index with those rows
+    con.execute("INSERT INTO items_raw(items_raw, rank) VALUES('integrity-check', 1)")
+    con.execute("INSERT INTO items_fold(items_fold) VALUES('integrity-check')")
+except sqlite3.DatabaseError as e:
+    raise SystemExit(f"FTS drift detected ({e}); run: sm doctor --rebuild-fts")
 con.close()
-print(f"integrity={ic} items={total} fts_raw_matched={matched}")
-if total != matched:
-    raise SystemExit("FTS rowid drift detected; run: sm doctor --rebuild-fts")
+print(f"integrity={ic} fts=ok")
 PY
 ```
 
-Done when: all Tier-1 commands exit `0`, `integrity=ok`, and `items == fts_raw_matched` (or `sm doctor --rebuild-fts` passes).
+Done when: all Tier-1 commands exit `0`, `integrity=ok`, and `fts=ok` (or `sm doctor --rebuild-fts` passes).
 
 ### Phase 4: Verify & Report
 

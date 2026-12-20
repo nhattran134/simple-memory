@@ -1530,16 +1530,13 @@ pub fn check_and_rebuild(conn: &Connection, rebuild_fts: bool) -> Result<CheckRe
     if rebuild_fts {
         transaction(conn, None, |conn| {
             conn.execute("DELETE FROM items_fold", [])?;
-            conn.execute("DELETE FROM items_raw", [])?;
             conn.execute(
                 "INSERT INTO items_fold(rowid, refs, title, tags, body) \
                  SELECT rowid, sm_fold(refs), sm_fold(title), sm_fold(tags), sm_fold(body) FROM items",
                 [],
             )?;
-            conn.execute(
-                "INSERT INTO items_raw(rowid, title, body) SELECT rowid, title, body FROM items",
-                [],
-            )?;
+            // items_raw reads title and body from items (external content): rebuild its index
+            conn.execute("INSERT INTO items_raw(items_raw) VALUES('rebuild')", [])?;
             Ok(())
         })?;
     }
@@ -1552,8 +1549,9 @@ pub fn check_and_rebuild(conn: &Connection, rebuild_fts: bool) -> Result<CheckRe
         "INSERT INTO items_fold(items_fold) VALUES('integrity-check')",
         [],
     )?;
+    // rank 1: compare the external-content index with items, not only its own structure
     conn.execute(
-        "INSERT INTO items_raw(items_raw) VALUES('integrity-check')",
+        "INSERT INTO items_raw(items_raw, rank) VALUES('integrity-check', 1)",
         [],
     )?;
     Ok(CheckResult {

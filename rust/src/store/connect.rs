@@ -42,6 +42,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
             "/migrations/0003_dedupe_per_file.sql"
         )),
     ),
+    (
+        4,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/0004_items_raw_external_content.sql"
+        )),
+    ),
 ];
 
 /// The schema version the shipped migrations reach.
@@ -458,18 +465,18 @@ mod tests {
         assert_eq!(pragma(&conn, "journal_mode").to_lowercase(), "wal");
         assert_eq!(pragma(&conn, "busy_timeout"), "5000");
         assert_eq!(pragma(&conn, "foreign_keys"), "1");
-        assert_eq!(pragma(&conn, "user_version"), "3");
+        assert_eq!(pragma(&conn, "user_version"), "4");
         drop(conn);
-        // A second connect finds user_version 3 and runs no migration.
+        // A second connect finds user_version 4 and runs no migration.
         let conn = connect(db.to_str().unwrap(), None).unwrap();
-        assert_eq!(apply_migrations(&conn, None).unwrap(), 3);
+        assert_eq!(apply_migrations(&conn, None).unwrap(), 4);
     }
 
-    /// A store at version 2: the first two migrations, as an older build left it.
-    fn store_at_version_2(db: &std::path::Path) {
+    /// A store at version `upto`: the first `upto` migrations, as an older build left it.
+    fn store_at_version(db: &std::path::Path, upto: usize) {
         let conn = Connection::open(db).unwrap();
         register_fold(&conn).unwrap();
-        for &(version, sql) in &MIGRATIONS[..2] {
+        for &(version, sql) in &MIGRATIONS[..upto] {
             for stmt in split_sql_statements(sql) {
                 execute(&conn, &stmt).unwrap();
             }
@@ -525,7 +532,7 @@ mod tests {
         assert!(missing.is_file());
 
         let old = d.path().join("old.db");
-        store_at_version_2(&old);
+        store_at_version(&old, 2);
         let conn = connect_readonly(old.to_str().unwrap(), None).unwrap();
         assert!(!conn.is_readonly(rusqlite::MAIN_DB).unwrap());
         assert_eq!(
@@ -533,6 +540,110 @@ mod tests {
             CURRENT_SCHEMA_VERSION.to_string()
         );
         assert_eq!(pragma(&conn, "journal_mode").to_lowercase(), "wal");
+    }
+
+    /// The ids `items_raw MATCH q` finds, joined to items as search.rs joins them.
+    fn raw_ids(conn: &Connection, q: &str) -> Vec<String> {
+        let mut st = conn
+            .prepare(
+                "SELECT i.id FROM items_raw JOIN items i ON i.rowid = items_raw.rowid \
+                 WHERE items_raw MATCH ?1 ORDER BY i.id",
+            )
+            .unwrap();
+        st.query_map([q], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    // Migration 4 makes items_raw an index over items (external content): a version 3 store with
+    // accented rows keeps its accent-exact search, drops the copy of every title and body, and its
+    // index stays in step with items through insert, update, delete and `sm doctor --rebuild-fts`.
+    #[test]
+    fn migration_4_keeps_accented_search_with_items_raw_over_items() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("memory.db");
+        store_at_version(&db, 3);
+        let raw_tables = |conn: &Connection| -> Vec<String> {
+            let mut st = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE name LIKE 'items_raw%' ORDER BY name",
+                )
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        {
+            let old = Connection::open(&db).unwrap();
+            register_fold(&old).unwrap();
+            old.execute_batch(
+                "INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash) VALUES
+                 ('m_1', 'r', 'fact', 'Café rule', 'crème brûlée', 'decided', 'x', 'h1'),
+                 ('m_2', 'r', 'fact', 'Cafe plain', 'creme brulee', 'decided', 'x', 'h2')",
+            )
+            .unwrap();
+            assert!(raw_tables(&old).contains(&"items_raw_content".to_string()));
+        }
+        let conn = connect(db.to_str().unwrap(), None).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), "4");
+        assert_eq!(
+            raw_tables(&conn),
+            [
+                "items_raw",
+                "items_raw_config",
+                "items_raw_data",
+                "items_raw_docsize",
+                "items_raw_idx"
+            ]
+        );
+        // remove_diacritics 0: an accented word finds only its accented form.
+        assert_eq!(raw_ids(&conn, "café"), ["m_1"]);
+        assert_eq!(raw_ids(&conn, "cafe"), ["m_2"]);
+        assert_eq!(raw_ids(&conn, "brûlée"), ["m_1"]);
+        // rank 1: an external-content index is compared with the rows of items.
+        let in_step = |conn: &Connection| {
+            conn.execute(
+                "INSERT INTO items_raw(items_raw, rank) VALUES('integrity-check', 1)",
+                [],
+            )
+            .unwrap();
+        };
+        in_step(&conn);
+
+        conn.execute(
+            "INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash) \
+             VALUES ('m_3', 'r', 'fact', 'Đorđe notes', 'b', 'decided', 'x', 'h3')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(raw_ids(&conn, "đorđe"), ["m_3"]);
+        in_step(&conn);
+
+        conn.execute("UPDATE items SET title = 'Crêpe rule' WHERE id = 'm_1'", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "café"), Vec::<String>::new());
+        assert_eq!(raw_ids(&conn, "crêpe"), ["m_1"]);
+        in_step(&conn);
+
+        conn.execute("DELETE FROM items WHERE id = 'm_3'", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "đorđe"), Vec::<String>::new());
+        in_step(&conn);
+
+        // An index out of step with items fails the check; --rebuild-fts fills it again from items.
+        conn.execute("INSERT INTO items_raw(items_raw) VALUES('delete-all')", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "crêpe"), Vec::<String>::new());
+        let err = crate::store::items::check_and_rebuild(&conn, false).unwrap_err();
+        assert_eq!(err.msg, "database disk image is malformed");
+        let r = crate::store::items::check_and_rebuild(&conn, true).unwrap();
+        assert_eq!((r.integrity.as_str(), r.total), ("ok", 2));
+        assert_eq!(raw_ids(&conn, "crêpe"), ["m_1"]);
+        assert_eq!(raw_ids(&conn, "cafe"), ["m_2"]);
+        assert_eq!(raw_ids(&conn, "brûlée"), ["m_1"]);
+        in_step(&conn);
     }
 
     #[test]
@@ -568,7 +679,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(migrate_under_lock(&loser, None).unwrap(), 3);
+        assert_eq!(migrate_under_lock(&loser, None).unwrap(), 4);
         assert!(loser.is_autocommit());
         assert_eq!(
             loser
@@ -576,7 +687,7 @@ mod tests {
                 .unwrap(),
             "m_1"
         );
-        assert_eq!(user_version(&loser).unwrap(), 3);
+        assert_eq!(user_version(&loser).unwrap(), 4);
     }
 
     #[test]

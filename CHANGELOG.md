@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Schema version 4: `items_raw` is an external-content FTS5 index over `items` (`content='items'`), so the store no longer keeps a second copy of every title and body. The upgrade rebuilds the index from `items`; accented search works as before. `sm doctor` compares the `items_raw` index with `items`, and `sm doctor --rebuild-fts` rebuilds it with the FTS5 `rebuild` command.
+
+### Fixed
+
+- The CI dead-code scan passes again: `local_query`, which only tests call, builds only for tests.
+
 ## 0.10.0
 
 ### Added

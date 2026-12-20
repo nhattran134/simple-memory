@@ -24,7 +24,7 @@ use simple_memory::core::item::{Item, epoch_to_as_of};
 use simple_memory::service::capture::Completed;
 use simple_memory::service::query::local_min_idf_from_cfg;
 use simple_memory::service::recall::{
-    Backoff, FAILURE_DEDUPE_S, local_query, run_prompt_hook_json,
+    Backoff, FAILURE_DEDUPE_S, local_query_on, run_prompt_hook_json,
 };
 use simple_memory::store::items::put_item;
 
@@ -648,7 +648,8 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
         &home.join("config.toml"),
         "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\n",
     );
-    let (_, items_small, _) = local_query(
+    let (_, items_small, _) = local_query_on(
+        None,
         "tell me about obsidian today",
         4,
         0,
@@ -670,7 +671,8 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
         &home.join("config.toml"),
         "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\n",
     );
-    let (_, items_def, _) = local_query(
+    let (_, items_def, _) = local_query_on(
+        None,
         "tell me about obsidian today",
         4,
         0,
@@ -688,7 +690,8 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
         &home.join("config.toml"),
         "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\nlocal_min_idf = 2.0\n",
     );
-    let (_, items_low, _) = local_query(
+    let (_, items_low, _) = local_query_on(
+        None,
         "tell me about obsidian today",
         4,
         0,
@@ -706,7 +709,8 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
         &home.join("config.toml"),
         "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\nlocal_min_idf = 3.5\n",
     );
-    let (_, items_hi, _) = local_query(
+    let (_, items_hi, _) = local_query_on(
+        None,
         "tell me about obsidian today",
         4,
         0,
@@ -724,7 +728,8 @@ fn local_min_idf_config_defaults_override_zero_disable_and_validation() {
         &home.join("config.toml"),
         "[catch_up]\nenabled = false\n[prompt_hook]\nmodel = \"none\"\nlocal_min_idf = 0.0\n",
     );
-    let (_, items_zero, _) = local_query(
+    let (_, items_zero, _) = local_query_on(
+        None,
         "tell me about obsidian today",
         4,
         0,

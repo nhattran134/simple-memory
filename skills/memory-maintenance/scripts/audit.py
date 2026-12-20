@@ -254,13 +254,14 @@ def _run_audit(
     ):
         status_counts[r["bucket"]] = {"count": int(r["cnt"]), "body_bytes": int(r["body_bytes"])}
 
-    # Integrity & FTS rowid alignment checks for both raw and folded FTS5 tables
+    # Integrity & FTS rowid alignment checks for both raw and folded FTS5 tables. items_raw reads
+    # title/body from items (external content), so a join on its columns always matches; its
+    # per-row index table items_raw_docsize shows which items rows the index holds.
     fts_items_total, fts_raw_matched, fts_fold_joined, fts_fold_count = con.execute(
         """
         SELECT
           (SELECT count(*) FROM items),
-          (SELECT count(*) FROM items i JOIN items_raw r ON r.rowid = i.rowid
-           WHERE r.title = i.title AND r.body = i.body),
+          (SELECT count(*) FROM items i JOIN items_raw_docsize d ON d.id = i.rowid),
           (SELECT count(*) FROM items i JOIN items_fold f ON f.rowid = i.rowid),
           (SELECT count(*) FROM items_fold)
         """

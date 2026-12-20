@@ -428,6 +428,7 @@ pub fn matching_scope_paths(
 }
 
 /// `local_query(prompt, limit=..., extra=..., projects=..., repo=..., home=..., cwd=..., deadline=...)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn local_query(
     prompt: &str,
@@ -446,7 +447,7 @@ pub fn local_query(
 
 /// `local_query` on `store` when the caller has one open, else on a store it opens.
 #[allow(clippy::too_many_arguments)]
-fn local_query_on(
+pub fn local_query_on(
     store: Option<&Connection>,
     prompt: &str,
     limit: i64,
