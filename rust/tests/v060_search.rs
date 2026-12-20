@@ -23,7 +23,9 @@ use simple_memory::config::{config_toml_value, defaults_value, load_config_value
 use simple_memory::core::item::{Item, epoch_to_as_of};
 use simple_memory::service::capture::Completed;
 use simple_memory::service::query::local_min_idf_from_cfg;
-use simple_memory::service::recall::{Backoff, local_query, run_prompt_hook_json};
+use simple_memory::service::recall::{
+    Backoff, FAILURE_DEDUPE_S, local_query, run_prompt_hook_json,
+};
 use simple_memory::store::items::put_item;
 
 const TS: &str = "2026-10-25T10:00:00+00:00";
@@ -959,24 +961,25 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
 
     let bo_path = home.join("hook").join("backoff.json");
 
-    // 2 failures open backoff recording cmd/model/timeout.
+    // 3 failures, each past the dedupe window, open backoff recording cmd/model/timeout.
+    let age_failure = || {
+        let mut b = Backoff::read(&bo_path).unwrap();
+        b.last_failure_at -= FAILURE_DEDUPE_S;
+        b.write(&bo_path).unwrap();
+    };
     set_hook_cfg("/bad/claude", "haiku", 8.0);
-    run_prompt_hook_json(
-        &make_payload("why zebra failover broke"),
-        false,
-        home.to_str(),
-        &fail_runner,
-    )
-    .unwrap();
-    run_prompt_hook_json(
-        &make_payload("why zebra failover broke"),
-        false,
-        home.to_str(),
-        &fail_runner,
-    )
-    .unwrap();
+    for _ in 0..3 {
+        run_prompt_hook_json(
+            &make_payload("why zebra failover broke"),
+            false,
+            home.to_str(),
+            &fail_runner,
+        )
+        .unwrap();
+        age_failure();
+    }
     let bo = Backoff::read(&bo_path).unwrap();
-    assert_eq!(bo.failures, 2);
+    assert_eq!(bo.failures, 3);
     assert_eq!(bo.rewrite_cmd.as_deref(), Some("/bad/claude"));
     assert_eq!(bo.rewrite_model.as_deref(), Some("haiku"));
     assert_eq!(bo.rewrite_timeout, Some(8.0));
@@ -1006,7 +1009,7 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
     ] {
         // Re-seed active backoff for ("/bad/claude", "haiku", 8.0).
         Backoff {
-            failures: 2,
+            failures: 3,
             until: clock::now_epoch() + 600.0,
             error: "boom".into(),
             cause: "error".into(),
@@ -1014,6 +1017,7 @@ fn backoff_auto_invalidates_when_rewrite_config_changes_and_stays_active_otherwi
             rewrite_cmd: Some("/bad/claude".into()),
             rewrite_model: Some("haiku".into()),
             rewrite_timeout: Some(8.0),
+            ..Default::default()
         }
         .write(&bo_path)
         .unwrap();

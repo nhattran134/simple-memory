@@ -331,8 +331,28 @@ fn wait_left(
         .map_err(|e| SmError::from_io(&e, None))
 }
 
+/// How long the error path waits for a killed child to be reaped.
+const REAP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// SIGKILL the child's process group (the child leads it: `process_group(0)`), then the child
+/// itself in case the group is already gone, and reap it within `REAP_WAIT`: a grandchild that
+/// holds the pipes dies with it, and a child that cannot exit at once never holds the caller
+/// past its deadline.
+fn kill_and_reap(child: &mut std::process::Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) on the group the unreaped child leads; it touches no memory. The
+        // child is not reaped yet, so its pid, and the group id, still name it.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let until = std::time::Instant::now() + REAP_WAIT;
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn run_process(r: &Run) -> Result<Completed, SmError> {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     if r.argv.iter().chain(&r.cwd).any(|a| a.contains('\0')) {
         return Err(SmError::value("embedded null byte"));
     }
@@ -356,6 +376,8 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     });
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // its own process group, so a timeout also ends what it started (a shell's children)
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
         SmError::os(
             e.raw_os_error().unwrap_or(libc::ENOENT),
@@ -388,8 +410,7 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     let (status, (out, err)) = match exchanged {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             return Err(e);
         }
     };
@@ -610,7 +631,8 @@ fn agy_repo(scan: &SessionScan, aliases: &Aliases, roots: &RepoRoots) -> String 
             best = Some((repo, *n));
         }
     }
-    best.map_or_else(|| "unassigned".to_string(), |(r, _)| r.clone())
+    // "" as in `card_repo`: a conversation no path maps counts as unmapped, never as a card
+    best.map_or_else(String::new, |(r, _)| r.clone())
 }
 
 /// Where a transcript comes from; it picks the reader.
@@ -853,29 +875,40 @@ pub fn live_item(
 
 /// Delete every live item, and its state entry, whose session is not in `keep`: the sessions in
 /// progress this pass and those `max_per_run` stopped the pass before. The rest were judged, or
-/// their transcript is gone or aged out.
+/// their transcript is gone or aged out. A transcript this process may not stat (a sandboxed
+/// run) is not a gone one: its item and state entry stay for a run that can read it.
 fn sweep_live(
     conn: &Connection,
     state: &mut Map<String, Value>,
     keep: &HashSet<String>,
 ) -> Result<(), SmError> {
-    let sources: Vec<String> = conn
+    let rows: Vec<(String, String)> = conn
         .prepare(&format!(
-            "SELECT source FROM items WHERE source LIKE 'live:%' AND {LIVE_ONLY}"
+            "SELECT source, evidence FROM items WHERE source LIKE 'live:%' AND {LIVE_ONLY}"
         ))?
-        .query_map([], |r| r.get(0))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for source in sources {
-        if !keep.contains(&source[LIVE_PREFIX.len()..]) {
-            conn.execute(
-                &format!("DELETE FROM items WHERE source = ? AND {LIVE_ONLY}"),
-                [&source],
-            )?;
+    let mut denied: HashSet<String> = HashSet::new();
+    for (source, evidence) in rows {
+        let sid = &source[LIVE_PREFIX.len()..];
+        if keep.contains(sid) {
+            continue;
         }
+        if !evidence.is_empty()
+            && std::fs::metadata(&evidence)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            denied.insert(sid.to_string());
+            continue;
+        }
+        conn.execute(
+            &format!("DELETE FROM items WHERE source = ? AND {LIVE_ONLY}"),
+            [&source],
+        )?;
     }
     state.retain(|k, _| {
         k.strip_prefix(LIVE_PREFIX)
-            .is_none_or(|sid| keep.contains(sid))
+            .is_none_or(|sid| keep.contains(sid) || denied.contains(sid))
     });
     Ok(())
 }
@@ -1413,6 +1446,65 @@ mod tests {
     }
 
     #[test]
+    fn sweep_live_keeps_an_item_whose_transcript_it_may_not_stat() {
+        let d = tempfile::tempdir().unwrap();
+        let conn = connect(&d.path().join("memory.db").to_string_lossy(), None).unwrap();
+        let locked = d.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let denied = locked.join("t-denied.jsonl");
+        std::fs::write(&denied, "{}").unwrap();
+        let mut state = Map::new();
+        for (sid, evidence) in [
+            ("s-denied", denied.clone()),
+            ("s-gone", d.path().join("t-gone.jsonl")),
+            ("s-kept", d.path().join("t-kept.jsonl")),
+        ] {
+            let mut it = Item::new(
+                &format!("m_{sid}"),
+                "r1",
+                "episode",
+                &format!("In progress: {sid}"),
+                &format!("the latest turns of {sid}"),
+                "executed",
+            );
+            it.tags = "session-live".into();
+            it.source = format!("{LIVE_PREFIX}{sid}");
+            it.evidence = evidence.to_string_lossy().into_owned();
+            let failed = put_items_batch(&conn, std::slice::from_ref(&it), false)
+                .unwrap()
+                .5;
+            assert!(failed.is_empty(), "{failed:?}");
+            live_set(&mut state, sid, 2, 1.0, 1.0);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root reads past a 0o000 folder: there is no denied stat to test then
+        let blocked = std::fs::metadata(&denied)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let keep: HashSet<String> = ["s-kept".to_string()].into();
+        let res = sweep_live(&conn, &mut state, &keep);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        res.unwrap();
+        let mut left: Vec<String> = conn
+            .prepare("SELECT source FROM items ORDER BY source")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut entries: Vec<String> = state.keys().cloned().collect();
+        entries.sort();
+        left.sort();
+        if blocked {
+            let want = ["live:s-denied", "live:s-kept"];
+            assert_eq!(left, want, "a denied stat is not a gone transcript");
+            assert_eq!(entries, want);
+        } else {
+            assert_eq!(left, ["live:s-kept"]);
+        }
+    }
+
+    #[test]
     fn parse_card_strips_prefixes_and_keeps_bullets() {
         let (t, b) =
             parse_card("## **Fix the loader**\n\n- Done: x\n* Open: y\nnot a bullet\n").unwrap();
@@ -1586,6 +1678,43 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(e.class, "UnicodeDecodeError");
+    }
+
+    #[test]
+    fn a_timeout_kills_the_whole_process_group_and_returns_on_time() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("grandchild.pid");
+        // the grandchild holds the stdout pipe open, so the read waits for the timeout
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let started = std::time::Instant::now();
+        let e = run_process(&Run {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+            timeout: Some(0.5),
+            text: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(e.class, "TimeoutExpired");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = || {
+            // SAFETY: signal 0 only checks that the pid exists; it touches no memory.
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(), "the grandchild {pid} outlived the timeout");
     }
 
     #[test]

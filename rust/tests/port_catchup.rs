@@ -2348,14 +2348,13 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
     for f in &olds {
         write(f, "");
     }
-    let others = [
-        "memory-20260101-000000-pre-refs.db",
-        "memory-20260101-000000-auto.db-wal",
-        "config-x.toml",
-    ];
+    let others = ["memory-20260101-000000-pre-refs.db", "config-x.toml"];
     for n in others {
         write(&bdir.join(n), "");
     }
+    // the sidecar of the copy the prune removes goes with it
+    let sidecar = bdir.join("memory-20260101-000000-auto.db-wal");
+    write(&sidecar, "");
     let res = run_backup_keep(Some(7), e.h()).unwrap();
     assert_eq!(
         (res.quick_check.as_str(), res.items, res.deleted.clone()),
@@ -2381,6 +2380,7 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
     want.extend(others.iter().map(|s| s.to_string()));
     want.sort();
     assert_eq!(left, want);
+    assert!(!sidecar.exists());
     let copy = rusqlite::Connection::open(&res.path).unwrap();
     let titles: Vec<String> = copy
         .prepare("SELECT title FROM items")

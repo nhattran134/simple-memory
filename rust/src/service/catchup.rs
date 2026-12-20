@@ -22,7 +22,7 @@ use crate::error::{AtKey, SmError};
 use crate::service::backup::{backup_age_hours, run_backup_keep};
 use crate::service::capture::{Run, run_process};
 use crate::service::doctor::{
-    find_repo_dir, import_lag, import_lag_by_repo, is_missing_entry, tasklog_repo_dirs,
+    find_repo_dir, import_lag_by_repo, is_missing_entry, tasklog_repo_dirs,
 };
 use crate::service::import_::{
     cfg_on_val, cfg2_val, float_of_val, int_of_val, run_automemory_import, run_import,
@@ -40,7 +40,17 @@ fn counts(pairs: &[(&'static str, i64)]) -> Counts {
     pairs.iter().copied().collect()
 }
 
-fn automemory(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+/// (repo, source) of each active task item whose task log is gone, as `import_lag_by_repo`
+/// lists them. `imports` leaves its list here for `retire_missing`, so one run scans the task
+/// logs and handoffs once; `None` makes `retire_missing` scan for itself.
+pub type Gone = Vec<(String, String)>;
+
+fn automemory(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     if !cfg_on_val(cfg, "automemory", "enabled")? {
         return Ok(counts(&[("skipped", 1)]));
     }
@@ -58,12 +68,19 @@ fn automemory(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, S
 
 /// `_imports`: import each task log and handoff that `sm doctor --imports` lists as `not_stored:`
 /// (a task log whose body changed since its import is one); each task log it lists as
-/// `unreadable:` counts as a failed row.
-fn imports(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+/// `unreadable:` counts as a failed row. The import adds only items whose file exists, so the
+/// gone list it leaves for `retire_missing` still holds after it.
+fn imports(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    gone: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     let h = home.to_string_lossy();
     let conn = connect(&db_path_for(Some(&h))?.to_string_lossy(), None)?;
-    let lag = import_lag(&conn, cfg, Some(&h))?;
+    let (lag, missing) = import_lag_by_repo(&conn, cfg, Some(&h))?;
     drop(conn);
+    *gone = Some(missing);
     let mut c = counts(&[
         ("not_stored", lag.not_stored.len() as i64),
         ("inserted", 0),
@@ -124,11 +141,17 @@ fn in_git_repo(repo_dir: &Path) -> Result<bool, SmError> {
     }))
 }
 
-/// The checkouts of the repo; none for a folder outside git.
-fn worktrees(repo_dir: &Path) -> Result<Vec<PathBuf>, SmError> {
+/// The checkouts and the branch tips of the repo; none for a folder outside git. One
+/// `git rev-parse` decides both.
+fn checkouts_and_branches(repo_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), SmError> {
     if !in_git_repo(repo_dir)? {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    Ok((worktrees(repo_dir)?, branch_refs(repo_dir)?))
+}
+
+/// The checkouts of a repo `in_git_repo` accepted.
+fn worktrees(repo_dir: &Path) -> Result<Vec<PathBuf>, SmError> {
     let r = Run {
         argv: git(repo_dir, &["worktree", "list", "--porcelain"]),
         timeout: Some(10.0),
@@ -143,11 +166,8 @@ fn worktrees(repo_dir: &Path) -> Result<Vec<PathBuf>, SmError> {
         .collect())
 }
 
-/// The branch tips of the repo; none for a folder outside git.
+/// The branch tips of a repo `in_git_repo` accepted.
 fn branch_refs(repo_dir: &Path) -> Result<Vec<String>, SmError> {
-    if !in_git_repo(repo_dir)? {
-        return Ok(Vec::new());
-    }
     let r = Run {
         argv: git(
             repo_dir,
@@ -204,9 +224,19 @@ pub fn task_id_match(s: &str) -> Option<(String, String, String, String)> {
     ))
 }
 
+/// Below this many candidates the share with no repo folder is too small a sample to judge.
+const NO_FOLDER_MIN_CANDIDATES: i64 = 5;
+
 /// `_retire_missing`: retire each active task item whose file is gone from every checkout and
-/// branch of its repo.
-fn retire_missing(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+/// branch of its repo. When more than a fifth of 5+ candidates have no repo folder, the task
+/// log roots look unmounted or moved, not the task logs deleted: it retires none and keeps the
+/// counts with `guard_skipped=1`, so the next run with the folders back decides.
+fn retire_missing(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    gone: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     let h = home.to_string_lossy();
     let tl_roots = cfg2_val(cfg, "upkeep", "tasklog_roots")?;
     let al = aliases_val(cfg);
@@ -225,7 +255,11 @@ fn retire_missing(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Count
         ("no_folder", 0),
     ]);
     let conn = connect(&db_path_for(Some(&h))?.to_string_lossy(), None)?;
-    let (_, missing) = import_lag_by_repo(&conn, cfg, Some(&h))?;
+    let missing = match gone.take() {
+        Some(m) => m,
+        None => import_lag_by_repo(&conn, cfg, Some(&h))?.1,
+    };
+    let mut to_retire = Vec::new();
     for (repo, source) in &missing {
         let dir = if let Some(cached) = repo_dirs.get(repo) {
             cached.clone()
@@ -246,8 +280,9 @@ fn retire_missing(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Count
                 continue;
             };
             if !wts.contains_key(repo) {
-                wts.insert(repo.clone(), worktrees(&dir)?);
-                refs.insert(repo.clone(), branch_refs(&dir)?);
+                let (w, r) = checkouts_and_branches(&dir)?;
+                wts.insert(repo.clone(), w);
+                refs.insert(repo.clone(), r);
             }
             if let Some((y, m, d, rest)) =
                 task_id_match(source.strip_prefix("task:").unwrap_or(source))
@@ -270,14 +305,27 @@ fn retire_missing(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Count
                     continue;
                 }
             }
-            // a dry run counts the item as the other parts count theirs: what the run would do
-            c["retired"] += if dry_run { 1 } else { retire_item(&conn, &id)? };
+            to_retire.push(id);
         }
+    }
+    if c["candidates"] >= NO_FOLDER_MIN_CANDIDATES && c["no_folder"] * 5 > c["candidates"] {
+        // the row says why `retired` is 0
+        c.insert("guard_skipped", 1);
+        return Ok(c);
+    }
+    for id in to_retire {
+        // a dry run counts the item as the other parts count theirs: what the run would do
+        c["retired"] += if dry_run { 1 } else { retire_item(&conn, &id)? };
     }
     Ok(c)
 }
 
-fn backup(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+fn backup(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     let h = home.to_string_lossy();
     if !db_path_for(Some(&h))?.is_file() {
         return Ok(counts(&[("made", 0), ("deleted", 0)]));
@@ -306,14 +354,24 @@ fn backup(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmErr
     ]))
 }
 
-fn sessions(home: &Path, cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+fn sessions(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     if !cfg_on_val(cfg, "capture", "enabled")? {
         return Ok(counts(&[("skipped", 1)]));
     }
     crate::service::capture::run(home, cfg, dry_run)
 }
 
-fn upkeep(home: &Path, _cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+fn upkeep(
+    home: &Path,
+    _cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     let r = crate::service::upkeep::run(home, dry_run)?;
     Ok(counts(&[
         ("sessions", r.sessions),
@@ -322,15 +380,21 @@ fn upkeep(home: &Path, _cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmEr
     ]))
 }
 
-/// `_prune`: delete prompt-hook state files (`claude-*.json`, `agy-*`) not written for 14 days.
-fn prune(home: &Path, _cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmError> {
+/// `_prune`: delete prompt-hook state files (`claude-*.json`, `hermes-*.json`, `agy-*`) not written
+/// for 14 days.
+fn prune(
+    home: &Path,
+    _cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
     let hook_dir = home.join("hook");
     if !hook_dir.is_dir() {
         return Ok(counts(&[("deleted", 0)]));
     }
     let cutoff = crate::clock::now_epoch() - PRUNE_DAYS * 86400.0;
     let mut deleted = 0;
-    for pattern in ["claude-*.json", "agy-*"] {
+    for pattern in ["claude-*.json", "hermes-*.json", "agy-*"] {
         for f in glob_pattern(&hook_dir, pattern)? {
             if f.is_file() && path_mtime(&f)? < cutoff {
                 if !dry_run {
@@ -343,7 +407,7 @@ fn prune(home: &Path, _cfg: &toml::Value, dry_run: bool) -> Result<Counts, SmErr
     Ok(counts(&[("deleted", deleted)]))
 }
 
-type Part = fn(&Path, &toml::Value, bool) -> Result<Counts, SmError>;
+type Part = fn(&Path, &toml::Value, bool, &mut Option<Gone>) -> Result<Counts, SmError>;
 
 /// F1 registry. The backup runs first, so a part that writes has a copy from before it.
 pub const PARTS: [(&str, Part); 7] = [
@@ -473,12 +537,13 @@ pub fn run_catchup(home: Option<&str>) -> Result<Option<CatchupRow>, SmError> {
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
+    let mut gone: Option<Gone> = None;
     for (name, part) in PARTS {
         let t0 = Instant::now();
         let (counts, error) = if WRITES_DB.contains(&name) && !row.parts["backup"].ok {
             (Counts::new(), Some(SKIPPED_NO_BACKUP.to_string()))
         } else {
-            match part(&h, &cfg, false) {
+            match part(&h, &cfg, false, &mut gone) {
                 Ok(c) => (c, None),
                 Err(e) => {
                     row.ok = false;
@@ -610,6 +675,8 @@ mod tests {
         for (name, age) in [
             ("claude-new.json", day * 13),
             ("claude-old.json", day * 15),
+            ("hermes-new.json", day * 13),
+            ("hermes-old.json", day * 15),
             ("agy-old", day * 15),
             ("other-old.json", day * 15),
         ] {
@@ -617,15 +684,18 @@ mod tests {
             f.set_modified(now - age).unwrap();
         }
         let empty = toml::Value::Table(toml::Table::new());
-        assert_eq!(prune(home, &empty, true).unwrap()["deleted"], 2);
-        assert_eq!(std::fs::read_dir(&hook).unwrap().count(), 4);
-        assert_eq!(prune(home, &empty, false).unwrap()["deleted"], 2);
+        assert_eq!(prune(home, &empty, true, &mut None).unwrap()["deleted"], 3);
+        assert_eq!(std::fs::read_dir(&hook).unwrap().count(), 6);
+        assert_eq!(prune(home, &empty, false, &mut None).unwrap()["deleted"], 3);
         let mut left: Vec<String> = std::fs::read_dir(&hook)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, ["claude-new.json", "other-old.json"]);
+        assert_eq!(
+            left,
+            ["claude-new.json", "hermes-new.json", "other-old.json"]
+        );
     }
 
     #[test]
@@ -700,9 +770,15 @@ mod tests {
                 ("no_folder", 0),
             ])
         };
-        assert_eq!(retire_missing(&home, &cfg, true).unwrap(), want(1));
+        assert_eq!(
+            retire_missing(&home, &cfg, true, &mut None).unwrap(),
+            want(1)
+        );
         assert_eq!(task_rows(), vec![("active".to_string(), None)]);
-        assert_eq!(retire_missing(&home, &cfg, false).unwrap()["retired"], 1);
+        assert_eq!(
+            retire_missing(&home, &cfg, false, &mut None).unwrap()["retired"],
+            1
+        );
         assert_eq!(task_rows(), vec![("superseded".to_string(), None)]);
     }
 
@@ -744,7 +820,7 @@ mod tests {
         run_import("tasklog", t.to_str().unwrap(), false, false, Some(h)).unwrap();
         std::fs::remove_dir_all(repo.join("docs/tasklog")).unwrap();
         let cfg = load_config_value(Some(h)).unwrap();
-        let c = retire_missing(&home, &cfg, false).unwrap();
+        let c = retire_missing(&home, &cfg, false, &mut None).unwrap();
         assert_eq!((c["candidates"], c["retired"], c["no_folder"]), (1, 1, 0));
     }
 
@@ -802,7 +878,7 @@ mod tests {
         git_run(&["add", "-A"]);
         git_run(&["commit", "-qm", "drop docs/tasklog on main"]);
         let cfg = load_config_value(Some(h)).unwrap();
-        let c = retire_missing(&home, &cfg, false).unwrap();
+        let c = retire_missing(&home, &cfg, false, &mut None).unwrap();
         assert_eq!(
             (
                 c["candidates"],
@@ -846,7 +922,7 @@ mod tests {
         run_import("tasklog", t.to_str().unwrap(), false, false, Some(h)).unwrap();
         std::fs::remove_dir_all(repo.join("docs/tasklog")).unwrap();
         let cfg = load_config_value(Some(h)).unwrap();
-        let err = retire_missing(&home, &cfg, false).unwrap_err();
+        let err = retire_missing(&home, &cfg, false, &mut None).unwrap_err();
         assert!(err.msg.contains("git rev-parse failed"), "{}", err.msg);
         let conn = connect(&home.join("memory.db").to_string_lossy(), None).unwrap();
         let status: String = conn
@@ -911,7 +987,7 @@ mod tests {
         git_run(&repo, &["add", "-A"]);
         git_run(&repo, &["commit", "-qm", "drop docs/tasklog on main"]);
         let cfg = load_config_value(Some(h)).unwrap();
-        let c = retire_missing(&home, &cfg, false).unwrap();
+        let c = retire_missing(&home, &cfg, false, &mut None).unwrap();
         assert_eq!(
             (
                 c["candidates"],
@@ -921,5 +997,116 @@ mod tests {
             ),
             (1, 0, 1, 0)
         );
+    }
+
+    /// A home whose task log root holds repo `r1` with `kept` task items whose task logs were
+    /// deleted, and repo `r2` with `lost` task items whose whole folder is gone (no folder).
+    fn tasks_gone(kept: usize, lost: usize) -> (tempfile::TempDir, PathBuf, toml::Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = tmp.join("gh");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[upkeep]\ntasklog_roots = [\"{}\"]\nhandoff_dirs = []\n",
+                gh.display()
+            ),
+        )
+        .unwrap();
+        let h = home.to_str().unwrap();
+        for (name, n) in [("r1", kept), ("r2", lost)] {
+            let tl_dir = gh.join(name).join("docs/tasklog/2026-11-01");
+            std::fs::create_dir_all(&tl_dir).unwrap();
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(gh.join(name))
+                .env("HOME", &tmp)
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+            for k in 0..n {
+                let id = format!("20261101-09000{k}-{name}-t{k}");
+                let t = tl_dir.join(format!("09000{k}-{name}-t{k}.yaml"));
+                std::fs::write(
+                    &t,
+                    format!("id: {id}\ntitle: T {id}\nas_of: 2026-11-01T09:00:00+00:00\nresults:\n  - done {id}\n"),
+                )
+                .unwrap();
+                run_import("tasklog", t.to_str().unwrap(), false, false, Some(h)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(gh.join("r1/docs/tasklog")).unwrap();
+        std::fs::remove_dir_all(gh.join("r2")).unwrap();
+        let cfg = load_config_value(Some(h)).unwrap();
+        (dir, home, cfg)
+    }
+
+    fn active_tasks(home: &Path) -> i64 {
+        let conn = connect(&home.join("memory.db").to_string_lossy(), None).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM items WHERE kind = 'task' AND status = 'active'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn retire_missing_retires_none_when_over_a_fifth_of_the_candidates_have_no_folder() {
+        // 2 of 5 candidates (40%) have no repo folder: the roots look unmounted, so none retires
+        let (_d, home, cfg) = tasks_gone(3, 2);
+        for dry_run in [true, false] {
+            let c = retire_missing(&home, &cfg, dry_run, &mut None).unwrap();
+            assert_eq!(
+                c,
+                counts(&[
+                    ("candidates", 5),
+                    ("retired", 0),
+                    ("in_worktree", 0),
+                    ("on_branch", 0),
+                    ("no_folder", 2),
+                    ("guard_skipped", 1),
+                ]),
+                "dry_run={dry_run}"
+            );
+        }
+        assert_eq!(active_tasks(&home), 5);
+    }
+
+    #[test]
+    fn retire_missing_still_retires_when_a_fifth_or_fewer_have_no_folder() {
+        // 1 of 5 (20%) is not over a fifth; under 5 candidates the share is not judged at all
+        let (_d, home, cfg) = tasks_gone(4, 1);
+        let c = retire_missing(&home, &cfg, false, &mut None).unwrap();
+        assert_eq!((c["candidates"], c["retired"], c["no_folder"]), (5, 4, 1));
+        assert_eq!(c.get("guard_skipped"), None, "the guard did not trip");
+        assert_eq!(active_tasks(&home), 1);
+        let (_d, home, cfg) = tasks_gone(1, 3);
+        let c = retire_missing(&home, &cfg, false, &mut None).unwrap();
+        assert_eq!((c["candidates"], c["retired"], c["no_folder"]), (4, 1, 3));
+        assert_eq!(
+            c.get("guard_skipped"),
+            None,
+            "under 5 candidates the guard never trips"
+        );
+    }
+
+    #[test]
+    fn retire_missing_uses_the_gone_list_imports_left_and_takes_it() {
+        let (_d, home, cfg) = tasks_gone(2, 0);
+        // a list handed over is used as is: an empty one retires nothing, though two are gone
+        let mut gone = Some(Vec::new());
+        let c = retire_missing(&home, &cfg, false, &mut gone).unwrap();
+        assert_eq!((c["candidates"], c["retired"]), (0, 0));
+        assert_eq!(gone, None, "the list is taken, never read twice");
+        // the run order: imports leaves the list it scanned, retire_missing reads it
+        let mut gone = None;
+        imports(&home, &cfg, false, &mut gone).unwrap();
+        assert_eq!(gone.as_ref().map(Vec::len), Some(2));
+        let c = retire_missing(&home, &cfg, false, &mut gone).unwrap();
+        assert_eq!((c["candidates"], c["retired"]), (2, 2));
+        assert_eq!(active_tasks(&home), 0);
     }
 }

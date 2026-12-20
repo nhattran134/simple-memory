@@ -24,7 +24,7 @@ use crate::core::text::collapse_ws;
 use crate::core::text::{format_float, is_word};
 use crate::error::SmError;
 use crate::service::recall::{HAIKU_FLOOR_MIN_SCOPE, is_stopword};
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::search::{
     Filters, SearchOpts, count_matches, count_scope, head, head_cap, ids_matching, search,
     search_pool, search_scored,
@@ -123,6 +123,8 @@ pub struct QueryArgs<'a> {
     pub extra_scopes: StrList<'a>,
     pub home: Option<&'a str>,
     pub cwd: Option<&'a str>,
+    /// An open store to read instead of opening one (the prompt hook reads one store per run).
+    pub store: Option<&'a Connection>,
 }
 
 impl Default for QueryArgs<'_> {
@@ -142,6 +144,7 @@ impl Default for QueryArgs<'_> {
             extra_scopes: StrList::None,
             home: None,
             cwd: None,
+            store: None,
         }
     }
 }
@@ -311,8 +314,30 @@ fn prepare(
     Ok((filters, bias_list, scope_biases, cfg))
 }
 
-fn open(home: Option<&str>, deadline: Option<Instant>) -> Result<Connection, SmError> {
-    connect(&db_path_for(home)?.to_string_lossy(), deadline)
+/// The store a read runs on: the caller's open connection, or one opened read-only for it.
+enum Store<'a> {
+    Shared(&'a Connection),
+    Own(Connection),
+}
+
+impl std::ops::Deref for Store<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Store::Shared(c) => c,
+            Store::Own(c) => c,
+        }
+    }
+}
+
+fn open<'a>(a: &QueryArgs<'a>, deadline: Option<Instant>) -> Result<Store<'a>, SmError> {
+    match a.store {
+        Some(c) => Ok(Store::Shared(c)),
+        None => Ok(Store::Own(connect_readonly(
+            &db_path_for(a.home)?.to_string_lossy(),
+            deadline,
+        )?)),
+    }
 }
 
 /// `run_query`: `deadline` bounds the store's lock waits (the prompt hook).
@@ -322,7 +347,7 @@ pub fn run_query(
     deadline: Option<Instant>,
 ) -> Result<Vec<Item>, SmError> {
     let (filters, bias_list, scope_biases, _) = prepare(a, deadline)?;
-    let conn = open(a.home, deadline)?;
+    let conn = open(a, deadline)?;
     let f = Filters {
         include_history: a.include_history,
         ..filters
@@ -494,8 +519,9 @@ pub struct BelowFloor {
 pub type LocalFound = (String, Vec<Item>, Option<BelowFloor>);
 
 /// `run_local_query`: (the local query, its top `limit + extra` items over the idf floor) on one
-/// connection with the hook's deadline and `run_query`'s scope; ("", []) when none clears it. The
-/// floor applies only from HAIKU_FLOOR_MIN_SCOPE active items in scope, as the model's does.
+/// connection (`store`, else one it opens) with the hook's deadline and `run_query`'s scope;
+/// ("", []) when none clears it. The floor applies only from HAIKU_FLOOR_MIN_SCOPE active items in
+/// scope, as the model's does.
 #[allow(clippy::too_many_arguments)]
 pub fn run_local_query<S: AsRef<str>>(
     terms: &[S],
@@ -507,6 +533,7 @@ pub fn run_local_query<S: AsRef<str>>(
     home: Option<&str>,
     cwd: Option<&str>,
     deadline: Option<Instant>,
+    store: Option<&Connection>,
 ) -> Result<LocalFound, SmError> {
     let a = QueryArgs {
         limit,
@@ -514,6 +541,7 @@ pub fn run_local_query<S: AsRef<str>>(
         extra_scopes,
         home,
         cwd,
+        store,
         ..Default::default()
     };
     local_query_at(terms, codes, extra, &a, deadline, None)
@@ -536,7 +564,7 @@ fn local_query_at<S: AsRef<str>>(
         None => config_sets(home, "prompt_hook", "local_min_idf")?.then_some(configured),
     };
     let tau = set.unwrap_or(configured);
-    let conn = open(home, deadline)?;
+    let conn = open(a, deadline)?;
     let mut all: Vec<String> = terms.iter().map(|t| t.as_ref().to_string()).collect();
     all.extend(codes.iter().map(|c| fold(Some(c.as_ref()))));
     let df = scope_df(&conn, &all, &filters)?;
@@ -723,7 +751,7 @@ pub fn run_lookup(query_text: &str, a: &QueryArgs) -> Result<Lookup, SmError> {
         include_history: a.include_history,
         ..filters
     };
-    let conn = open(a.home, None)?;
+    let conn = open(a, None)?;
     let positive_query = strip_bool_words(query_text);
     let terms = query_terms(&positive_query);
     let has_content = terms.iter().any(|t| is_hint_term(t) && !is_stopword(t));
@@ -993,6 +1021,7 @@ pub fn lookup_json(lk: &Lookup) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::connect::connect;
 
     fn item(title: &str, body: &str, refs: &str) -> Item {
         let mut it = Item::bare("m_1", "r", "fact", title, body, "decided");
@@ -1524,6 +1553,7 @@ mod tests {
             Some(home),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!((query, items), (String::new(), vec![]));
@@ -1851,7 +1881,7 @@ mod tests {
     fn query_date_and_source_filters_validate_and_narrow_results() {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().to_str().unwrap();
-        let conn = open(Some(home), None).unwrap();
+        let conn = connect(&db_path_for(Some(home)).unwrap().to_string_lossy(), None).unwrap();
         for (id, as_of, src) in [
             ("m_early", "2026-05-01T10:00:00+00:00", "task:T-1"),
             ("m_mid", "2026-05-10T12:00:00+00:00", "agent:A-1"),

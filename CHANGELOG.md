@@ -2,16 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- `sm hook prompt --harness <claude|agy|hermes>` names the harness that runs the hook. `--agy` still works and means `--harness agy`. Hermes uses its `pre_llm_call` shell-hook shapes (the prompt in `extra.user_message`, the recall lines out as `{"context": ...}`), keeps its own session state (`hook/hermes-<id>.json`), is logged as `hermes`, and ignores `CLAUDE_CODE_ENTRYPOINT` as agy does.
+- `SM_SKIP_CATCHUP=1`, or any variable named in `[catch_up] skip_if_env`, keeps recall running but starts no background catch-up, for wrapped or sandboxed runs.
+
 ### Changed
 
 - `sm update` upgrades a pnpm install with `pnpm add -g`. An npm install still runs `npm install -g`.
 - `sm update` installs the exact version it found, such as `simple-memory@0.10.0`, not `simple-memory@latest`, since pnpm 12 resolves `@latest` to an older release until the newest one is older than its `minimumReleaseAge` (about a day).
 - The update notice the npm wrapper prints says only `Run: sm update`, which picks npm or pnpm. It no longer suggests `npm install -g simple-memory@latest`, which gave a pnpm user a second copy under npm.
 - A headless Claude Code run (`claude -p` or the SDK, `CLAUDE_CODE_ENTRYPOINT=sdk-...`) gets no prompt-hook recall and starts no background catch-up, so judge and eval scripts no longer call Haiku on every prompt or open a backoff that turns the rewrite off for interactive sessions. Set `SM_PROMPT_HOOK=1` to keep recall for such a run. An agy hook ignores the variable, since it describes Claude Code only.
+- The query model backoff opens after three failures in a row, not two, and a failure less than 5 seconds after the last counted one does not count, so a burst of parallel or retried prompts no longer turns the model off for 10 minutes.
+- `unassigned` and never-reorganized legacy items rank by a share of their score (0.75 and 0.85) instead of losing a flat 0.05, so the cut is the same at any score and no longer drops a better weak hit below a worse one.
+- `sm query`, `show`, `list`, `related`, `stats` and the prompt hook read the store over a read-only connection with no WAL switch, migration or write lock; the prompt hook opens it once per prompt. A missing store or one from an older version still goes through the normal open, which makes or migrates it.
+- `sm doctor --backfill-refs` reads only active items. Superseded and retired rows stay as they are.
+- usage.log rows for `sm query` also record `in` and `include_history`.
+- An agy session with no repo counts as unmapped in the catch-up row, as a card with no repo does, instead of being stored as `unassigned`.
 - Each catchup.log row also names `caller_pid`, the process that started the run (for a catch-up the prompt hook starts, the harness that ran the hook), and `cwd`, so two runs that saw different files can be traced to their callers.
 
 ### Fixed
 
+- A query model answer that is prose, such as an explanation or a refusal, is no longer used as the search query: the hook falls back to local keywords and logs `fallback="invalid"`.
+- A rewrite call that times out kills the whole process group it started, so a child the model CLI spawned no longer outlives the hook.
+- Catch-up retires nothing when more than a fifth of its candidates (from 5 up) have lost their folder, since that points to an unmounted or moved root rather than deleted repos. Its `retire_missing` counts then add `guard_skipped=1`. It also reads each repo's git state once.
+- A live session item whose transcript `sm` may not read (permission denied) is kept by the sweep instead of deleted.
+- The background catch-up starts in the `sm` home folder, so it never holds a deleted or unmounted working folder open.
+- `sm backup --keep` also deletes the `-wal` and `-shm` files of each copy it prunes.
 - A `[repos] roots` entry that is not a string, such as `roots = [5]`, now gives `repos.roots holds 5, which is not a path; write each root in quotes, for example roots = ["~/Documents/GitHub"]`. It gave Python's `argument should be a str or an os.PathLike object ...`.
 - The other config, log and transcript errors that used Python's wording now say in plain words what the value is and what was expected, and a config value of the wrong kind names its key. For example `[backup] keep = "x"` gives `[backup] keep: 'x' is not a whole number`, not `invalid literal for int() with base 10: 'x'`, and `[automemory] root = 3` gives `[automemory] root: 3 is not a path; write the path in quotes`. Exit codes are the same.
 

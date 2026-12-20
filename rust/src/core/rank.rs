@@ -21,8 +21,11 @@ pub const RECENCY_MAX_BOOST: f64 = 0.3;
 pub const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
 pub const ACCENT_MATCH_BOOST: f64 = 0.25;
 pub const CURRENT_REPO_BOOST: f64 = 0.05;
-pub const LEGACY_PENALTY: f64 = 0.05;
-pub const UNASSIGNED_PENALTY: f64 = 0.05;
+/// Scales the scored term of a legacy item that was never reorganized: a share, so it holds at
+/// any BM25 scale.
+pub const LEGACY_FACTOR: f64 = 0.85;
+/// Scales the scored term of an `unassigned` item, as `LEGACY_FACTOR` does.
+pub const UNASSIGNED_FACTOR: f64 = 0.75;
 pub const DEFAULT_QUERY_LIMIT: i64 = 6;
 pub const SECONDS_PER_DAY: f64 = 86400.0;
 pub const BIAS_RECENCY: &str = "recency";
@@ -452,21 +455,21 @@ pub fn score_candidates(
         } else {
             0.0
         };
-        let legacy_pen = if is_legacy_unreorganized(item) {
-            LEGACY_PENALTY
+        let legacy_factor = if is_legacy_unreorganized(item) {
+            LEGACY_FACTOR
         } else {
-            0.0
+            1.0
         };
-        let unassigned_pen = if item.repo == "unassigned" {
-            UNASSIGNED_PENALTY
+        let unassigned_factor = if item.repo == "unassigned" {
+            UNASSIGNED_FACTOR
         } else {
-            0.0
+            1.0
         };
         let score = bm25_scaled
             * (1.0 + recency + BIAS_BOOST * bias_hits.len() as f64 + accent_boost)
-            + repo_boost
-            - legacy_pen
-            - unassigned_pen;
+            * legacy_factor
+            * unassigned_factor
+            + repo_boost;
         let why = Why {
             ref_hits: hit_refs,
             phrase: fold_phrase_hit,
@@ -1153,6 +1156,76 @@ mod tests {
         assert_eq!(ids(&r), ["m_a_repo", "m_z_global"]);
     }
 
+    /// The unassigned and legacy factors scale the scored term, so they cost the same share at
+    /// any BM25 scale; the current-repo boost still adds.
+    #[test]
+    fn rank_factors_scale_the_scored_term_and_the_repo_boost_adds() {
+        let b = bias(&[]);
+        let o = ScoreOpts {
+            current_repo: Some("anvil"),
+            ..opts(&b)
+        };
+        let mk = |id: &str, repo: &str| {
+            item(
+                id,
+                repo,
+                "Deploy retry rule",
+                "Deploy retry rule",
+                "decided",
+                "",
+            )
+        };
+        let legacy = |id: &str, repo: &str| Item {
+            source: "legacy:memory".into(),
+            ..item(
+                id,
+                repo,
+                "Deploy retry rule",
+                "Deploy retry rule",
+                "n/a",
+                "",
+            )
+        };
+        let score_of = |cands: &[Candidate], id: &str| {
+            score_candidates(cands, "deploy retry", &o)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.item.id == id)
+                .unwrap()
+                .why
+                .score
+        };
+        let same = [
+            cand(mk("m_global", "global"), -1.0, None),
+            cand(mk("m_unassigned", "unassigned"), -1.0, None),
+            cand(legacy("legacy:m_global", "global"), -1.0, None),
+            cand(legacy("legacy:m_unassigned", "unassigned"), -1.0, None),
+            cand(mk("m_current", "anvil"), -1.0, None),
+        ];
+        assert_eq!(score_of(&same, "m_global"), 1.0);
+        assert_eq!(score_of(&same, "m_unassigned"), UNASSIGNED_FACTOR);
+        assert_eq!(score_of(&same, "legacy:m_global"), LEGACY_FACTOR);
+        assert_eq!(
+            score_of(&same, "legacy:m_unassigned"),
+            round_ndigits(LEGACY_FACTOR * UNASSIGNED_FACTOR, 4)
+        );
+        assert_eq!(score_of(&same, "m_current"), 1.0 + CURRENT_REPO_BOOST);
+
+        // Weak hits under one strong hit: a flat 0.05 cut would drop the unassigned item, which
+        // matches better, below the global one (0.06 - 0.05 < 0.04); a share keeps the order.
+        let weak = [
+            cand(mk("m_strong", "global"), -100.0, None),
+            cand(mk("m_a_weak_global", "global"), -4.0, None),
+            cand(mk("m_z_weak_unassigned", "unassigned"), -6.0, None),
+        ];
+        assert_eq!(score_of(&weak, "m_a_weak_global"), 0.04);
+        assert_eq!(score_of(&weak, "m_z_weak_unassigned"), 0.045);
+        assert_eq!(
+            ids(&rank_candidates(&weak, "deploy retry", &o).unwrap()),
+            ["m_strong", "m_z_weak_unassigned", "m_a_weak_global"]
+        );
+    }
+
     #[test]
     fn phrase_tier_requires_accented_words() {
         let ts = "2026-10-25T10:00:00+00:00";
@@ -1299,7 +1372,7 @@ mod tests {
                 row("m_a", &[], true, false, 1.2919)
             ]
         );
-        // the legacy penalty alone puts m_a above m_z (the id tie-break would not)
+        // the legacy factor alone puts m_a above m_z (the id tie-break would not)
         let legacy = Item {
             source: "legacy:memory".into(),
             ..mk("m_z", "Cache rule", "Cache rule")
@@ -1314,7 +1387,7 @@ mod tests {
             ),
             vec![
                 row("m_a", &[], true, false, 1.2919),
-                row("m_z", &[], true, false, 1.2419)
+                row("m_z", &[], true, false, 1.0981)
             ]
         );
     }

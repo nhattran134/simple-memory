@@ -39,8 +39,9 @@ use crate::service::query::{
     LocalFound, QueryArgs, StrList, default_bias_from_cfg, prefix_overlaps, resolve_scope_biases,
     run_local_query, run_query, scope_df,
 };
-use crate::store::connect::connect;
+use crate::store::connect::{bound_busy_wait, connect_readonly};
 use crate::store::search::{Filters, SearchOpts, count_scope, head, ids_matching, search_scored};
+use rusqlite::Connection;
 
 pub const DEFAULT_HAIKU_MIN_IDF: f64 = 3.0;
 /// Both idf floors, the model's `min_idf` and the local `local_min_idf`, apply only from this many
@@ -170,6 +171,36 @@ pub fn clean_query(raw: &str) -> String {
         }
     }
     String::new()
+}
+
+/// A query longer than this many words is prose, not search terms.
+const MAX_REWRITE_WORDS: usize = 12;
+
+/// Phrases a model writes when it reads its task back or explains itself instead of writing a
+/// query (matched in lowercase).
+const PROSE_PHRASES: [&str; 6] = [
+    "your task is",
+    "search query for the memory store",
+    "not to reply",
+    "the message is",
+    "so the query should",
+    "write the search query",
+];
+
+/// Openings of a model's reply to the user rather than a query (matched in lowercase).
+const PROSE_OPENERS: [&str; 4] = ["no, this ", "i am ", "i'm ", "sorry,"];
+
+/// True when the model's cleaned query reads as search terms. A reply, a refusal or the model's
+/// own task read back is false: more than 12 words, a phrase of `PROSE_PHRASES`, a sentence
+/// break (". ") in 8+ words, or an opening of `PROSE_OPENERS`. Ids, paths, flags and
+/// hyphenated names are words like any other.
+pub fn validate_rewritten_query(query: &str) -> bool {
+    let words = query.split_whitespace().count();
+    let lower = query.trim().to_lowercase();
+    words <= MAX_REWRITE_WORDS
+        && !PROSE_PHRASES.iter().any(|p| lower.contains(p))
+        && !(words >= 8 && query.contains(". "))
+        && !PROSE_OPENERS.iter().any(|p| lower.starts_with(p))
 }
 
 static REDACTED_MARK_RE: LazyLock<Regex> =
@@ -408,6 +439,24 @@ pub fn local_query(
     cwd: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<LocalFound, SmError> {
+    local_query_on(
+        None, prompt, limit, extra, projects, repo, home, cwd, deadline,
+    )
+}
+
+/// `local_query` on `store` when the caller has one open, else on a store it opens.
+#[allow(clippy::too_many_arguments)]
+fn local_query_on(
+    store: Option<&Connection>,
+    prompt: &str,
+    limit: i64,
+    extra: i64,
+    projects: Option<&toml::Value>,
+    repo: &str,
+    home: Option<&str>,
+    cwd: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<LocalFound, SmError> {
     let prompt = &redact_query(prompt);
     let empty_tbl = empty_toml_table();
     let (cfg_opt, loaded);
@@ -451,6 +500,7 @@ pub fn local_query(
         home,
         cwd,
         deadline,
+        store,
     )
 }
 
@@ -617,6 +667,15 @@ pub fn extract_prompt(payload: &Value) -> Result<String, SmError> {
     {
         return Ok(v.trim().to_string());
     }
+    // Hermes `pre_llm_call` puts the prompt under `extra`
+    if let Some(v) = payload
+        .get("extra")
+        .and_then(|e| e.get("user_message"))
+        .and_then(Value::as_str)
+        && !v.trim().is_empty()
+    {
+        return Ok(v.trim().to_string());
+    }
     if let Some(v) = payload.get("lastUserInput").and_then(Value::as_str) {
         let unwrapped = unwrap_agy_user_input(v);
         if !unwrapped.is_empty() {
@@ -751,8 +810,11 @@ fn log(home: &Path, row: &Row) {
 const COMPACT_MARK: &[u8] = br#""subtype":"compact_boundary""#;
 const SCAN_CHUNK_BYTES: usize = 1 << 20;
 pub const MAX_QUERY_LIMIT: i64 = 50;
-pub const BACKOFF_AFTER_FAILURES: i128 = 2;
+pub const BACKOFF_AFTER_FAILURES: i128 = 3;
 pub const BACKOFF_SECONDS: f64 = 600.0;
+/// A failure this soon after the last counted one is the same failure: a burst of hooks for one
+/// prompt (retries, parallel harnesses) never opens the backoff alone.
+pub const FAILURE_DEDUPE_S: f64 = 5.0;
 /// The hook's own work ends this long after it starts, below the 15 s timeout `sm hooks print` sets.
 pub const HOOK_BUDGET_S: f64 = 12.0;
 pub const CATCH_UP_ARGS: [&str; 3] = ["import", "catch-up", "--quiet"];
@@ -887,6 +949,8 @@ pub struct Backoff {
     pub rewrite_cmd: Option<String>,
     pub rewrite_model: Option<String>,
     pub rewrite_timeout: Option<f64>,
+    /// When the last counted failure happened (epoch seconds); 0 when none was counted.
+    pub last_failure_at: f64,
 }
 
 impl Backoff {
@@ -902,6 +966,7 @@ impl Backoff {
             rewrite_cmd: opt_str_of(g("rewrite_cmd")),
             rewrite_model: opt_str_of(g("rewrite_model")),
             rewrite_timeout: opt_finite_float_of(g("rewrite_timeout")),
+            last_failure_at: time_of(g("last_failure_at")),
         })
     }
 
@@ -920,6 +985,9 @@ impl Backoff {
         }
         if let Some(timeout) = self.rewrite_timeout.filter(|x| x.is_finite()) {
             map.insert("rewrite_timeout".into(), json!(timeout));
+        }
+        if self.last_failure_at != 0.0 {
+            map.insert("last_failure_at".into(), json!(self.last_failure_at));
         }
         write_json(path, &Value::Object(map))
     }
@@ -1045,10 +1113,18 @@ struct Session {
 }
 
 /// pos is first on the session's first run and after a compaction, a shrunk or a missing transcript.
-fn open_session(home: &Path, session_id: &str, transcript_path: &str) -> Result<Session, SmError> {
-    let path = home
-        .join("hook")
-        .join(format!("claude-{}.json", &sha_hex(session_id)[..16]));
+/// The state file is `hook/<harness>-<sha16>.json`.
+fn open_session(
+    home: &Path,
+    harness: Harness,
+    session_id: &str,
+    transcript_path: &str,
+) -> Result<Session, SmError> {
+    let path = home.join("hook").join(format!(
+        "{}-{}.json",
+        harness.name(),
+        &sha_hex(session_id)[..16]
+    ));
     let size = file_size(transcript_path)?;
     let Some(state) = SessionState::read(&path)? else {
         return Ok(Session {
@@ -1131,7 +1207,9 @@ fn backoff_active(
     Ok(true)
 }
 
-/// Two failures in a row skip the model for 10 minutes; the count stays unless rewrite config changed.
+/// Three failures in a row, each `FAILURE_DEDUPE_S` or more after the last counted one, skip the
+/// model for 10 minutes; the count stays unless rewrite config changed. A failure inside the
+/// dedupe window leaves the state as it is. A clock that went back counts the failure.
 fn record_rewrite(
     home: &Path,
     error: Option<&str>,
@@ -1146,6 +1224,10 @@ fn record_rewrite(
     };
     let state = Backoff::read(&path)?;
     let same_cfg = backoff_matches_config(&state, claude_bin, model, timeout);
+    let now = clock::now_epoch();
+    if same_cfg && (0.0..FAILURE_DEDUPE_S).contains(&(now - state.last_failure_at)) {
+        return Ok(());
+    }
     let failures = if same_cfg {
         state.failures.saturating_add(1)
     } else {
@@ -1157,7 +1239,7 @@ fn record_rewrite(
         cause
     };
     let until = if failures >= BACKOFF_AFTER_FAILURES {
-        clock::now_epoch() + BACKOFF_SECONDS
+        now + BACKOFF_SECONDS
     } else {
         0.0
     };
@@ -1170,6 +1252,7 @@ fn record_rewrite(
         rewrite_cmd: Some(claude_bin.to_string()),
         rewrite_model: Some(model.to_string()),
         rewrite_timeout: timeout,
+        last_failure_at: now,
     }
     .write(&path)
 }
@@ -1187,7 +1270,7 @@ fn take_backoff_notice(home: &Path, session_id: &str) -> Result<String, SmError>
     let end = clock::strftime_hm(&clock::localtime(Some(state.until))?)?;
     if state.cause == "timeout" {
         return Ok(format!(
-            "sm recall: the query model timed out twice in a row, so local keywords stand in until {end} (10-minute backoff); then sm tries the model again."
+            "sm recall: the query model timed out three times in a row, so local keywords stand in until {end} (10-minute backoff); then sm tries the model again."
         ));
     }
     let err = if state.error.is_empty() {
@@ -1196,7 +1279,7 @@ fn take_backoff_notice(home: &Path, session_id: &str) -> Result<String, SmError>
         format!(" ({})", state.error)
     };
     Ok(format!(
-        "sm recall: the query model failed twice in a row{err}, so local keywords stand in until {end} (10-minute backoff). Fix: put `claude` on PATH or set [prompt_hook] claude_bin; to use local keywords only, set [prompt_hook] model = \"none\"."
+        "sm recall: the query model failed three times in a row{err}, so local keywords stand in until {end} (10-minute backoff). Fix: put `claude` on PATH or set [prompt_hook] claude_bin; to use local keywords only, set [prompt_hook] model = \"none\"."
     ))
 }
 
@@ -1208,9 +1291,55 @@ fn st_mtime(p: &Path) -> Result<Option<f64>, SmError> {
     }
 }
 
-/// Touch the stamp, then start the catch-up detached: no wait, no inherited pipes.
-fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Result<(), SmError> {
+/// Keeps recall on but starts no catch-up, for a run that must not write or spawn in the
+/// background (a sandboxed or wrapped agent).
+const SKIP_CATCHUP_ENV: &str = "SM_SKIP_CATCHUP";
+
+/// True when this hook starts no catch-up: `SM_SKIP_CATCHUP` holds a value other than "", "0"
+/// or "false" (any case), or a `[catch_up] skip_if_env` name holds a value other than "" or "0".
+/// `env` reads one variable, so a test passes its own.
+fn skips_catch_up(
+    cfg: Option<&toml::Value>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<bool, SmError> {
+    let bad = || {
+        Err(SmError::value(
+            "the value must be a list of non-empty strings",
+        ))
+        .at_key("catch_up", "skip_if_env")
+    };
+    let names: Vec<&str> = match cfg.and_then(|c| c.get("skip_if_env")) {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => match items
+            .iter()
+            .map(|v| v.as_str().filter(|n| !n.is_empty()))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(names) => names,
+            None => return bad(),
+        },
+        Some(_) => return bad(),
+    };
+    let forced = env(SKIP_CATCHUP_ENV)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    Ok(forced
+        || names
+            .into_iter()
+            .any(|n| env(n).is_some_and(|v| !v.is_empty() && v != "0")))
+}
+
+/// Touch the stamp, then start the catch-up detached: no wait, no inherited pipes. A skip env
+/// var returns before the stamp, so the next hook without it still starts one.
+fn start_catch_up(
+    home: &Path,
+    cfg: Option<&toml::Value>,
+    harness: &str,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), SmError> {
     if !cfg.and_then(|c| c.get("enabled")).is_none_or(toml_truthy) {
+        return Ok(());
+    }
+    if skips_catch_up(cfg, env)? {
         return Ok(());
     }
     let stamp = home.join("hook").join("catchup.stamp");
@@ -1227,9 +1356,14 @@ fn start_catch_up(home: &Path, cfg: Option<&toml::Value>, harness: &str) -> Resu
         ensure_dir(stamp.parent().unwrap_or_else(|| Path::new(".")))?;
         touch(&stamp)?;
         let exe = std::env::current_exe().map_err(|e| SmError::from_io(&e, None))?;
+        // a relative home names a folder below the hook's cwd, not below the child's
+        let abs_home = std::fs::canonicalize(home)
+            .unwrap_or_else(|_| std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf()));
         let mut c = Command::new(exe);
+        // the hook's cwd may be a repo or a mount the detached child must not hold open
         c.args(CATCH_UP_ARGS)
-            .env("SIMPLE_MEMORY_HOME", home)
+            .current_dir(&abs_home)
+            .env("SIMPLE_MEMORY_HOME", &abs_home)
             // the harness that ran the hook, for the catch-up row
             .env(
                 "SM_CATCHUP_CALLER",
@@ -1369,20 +1503,49 @@ pub fn haiku_min_idf(hook_cfg: &toml::Value) -> Result<f64, SmError> {
     }
 }
 
+/// The prompt hook's one read-only store handle, opened at its first read. Each read bounds its lock
+/// wait by the time left before the hook's deadline. A store that does not open gives `None`, and
+/// the read opens its own, which reports why.
+struct HookStore<'h> {
+    home: Option<&'h str>,
+    deadline: Instant,
+    conn: std::cell::OnceCell<Option<Connection>>,
+}
+
+impl<'h> HookStore<'h> {
+    fn new(home: Option<&'h str>, deadline: Instant) -> Self {
+        HookStore {
+            home,
+            deadline,
+            conn: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&Connection> {
+        let conn = self
+            .conn
+            .get_or_init(|| {
+                db_path_for(self.home)
+                    .ok()
+                    .and_then(|p| connect_readonly(&p.to_string_lossy(), Some(self.deadline)).ok())
+            })
+            .as_ref()?;
+        bound_busy_wait(conn, Some(self.deadline)).ok()?;
+        Some(conn)
+    }
+}
+
 /// Does the store hold a live item from `source`? Best effort: a store that cannot answer here fails
 /// the search after this, which reports it.
-fn has_item_from(home: Option<&str>, source: &str, deadline: Instant) -> bool {
-    db_path_for(home)
-        .ok()
-        .and_then(|p| connect(&p.to_string_lossy(), Some(deadline)).ok())
-        .is_some_and(|c| {
-            c.query_row(
-                "SELECT 1 FROM items WHERE source = ? AND tags = 'session-live' LIMIT 1",
-                [source],
-                |_| Ok(()),
-            )
-            .is_ok()
-        })
+fn has_item_from(store: &HookStore, source: &str) -> bool {
+    store.get().is_some_and(|c| {
+        c.query_row(
+            "SELECT 1 FROM items WHERE source = ? AND tags = 'session-live' LIMIT 1",
+            [source],
+            |_| Ok(()),
+        )
+        .is_ok()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1391,7 +1554,7 @@ fn haiku_search_and_floor(
     query: &str,
     fetch_limit: i64,
     matched_scopes: &[String],
-    home: Option<&str>,
+    store: &HookStore,
     cwd: &str,
     deadline: Instant,
     min_idf: f64,
@@ -1417,17 +1580,24 @@ fn haiku_search_and_floor(
         extra_scope,
         ..Default::default()
     };
-    let conn = connect(&db_path_for(home)?.to_string_lossy(), Some(deadline))?;
+    let own;
+    let conn = match store.get() {
+        Some(c) => c,
+        None => {
+            own = connect_readonly(&db_path_for(store.home)?.to_string_lossy(), Some(deadline))?;
+            &own
+        }
+    };
     let opts = SearchOpts {
         bias: &bias_list,
         scope_biases: &scope_biases,
     };
-    let (scored, _) = search_scored(&conn, query, &f, &opts, Some(0))?;
+    let (scored, _) = search_scored(conn, query, &f, &opts, Some(0))?;
     let scored = head(scored, fetch_limit);
     if scored.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let n_scope = count_scope(&conn, &f)?;
+    let n_scope = count_scope(conn, &f)?;
     if n_scope < HAIKU_FLOOR_MIN_SCOPE {
         return Ok((scored.into_iter().map(|s| s.item).collect(), Vec::new()));
     }
@@ -1440,7 +1610,7 @@ fn haiku_search_and_floor(
     for t in query_terms(query) {
         push_term(&t);
     }
-    let df = scope_df(&conn, &raw_terms, &f)?;
+    let df = scope_df(conn, &raw_terms, &f)?;
     let mut indexed: Vec<(usize, &str, i64)> = raw_terms
         .iter()
         .enumerate()
@@ -1456,7 +1626,7 @@ fn haiku_search_and_floor(
     for (_, t, d) in indexed {
         let idf = (n_scope as f64 / d as f64).ln();
         if idf > 0.0 {
-            for item_id in ids_matching(&conn, &quote_fts_term(t), &candidate_ids)? {
+            for item_id in ids_matching(conn, &quote_fts_term(t), &candidate_ids)? {
                 let kept = item_terms.entry(item_id.clone()).or_default();
                 if !kept.iter().any(|k| *k == t || prefix_overlaps(k, t)) {
                     kept.push(t);
@@ -1500,22 +1670,64 @@ pub fn subprocess_run(
     })
 }
 
-/// `run_prompt_hook_json(payload, agy=..., home=..., runner=...)`: the query, items and notice to
-/// inject for this prompt, or None to inject nothing.
+/// The agent harness that ran the hook. Claude Code and Hermes send the same payload (`prompt`,
+/// `session_id`, `transcript_path`) and read the same output; Hermes keeps its own session state
+/// (`hook/hermes-<sha16>.json`) and log name. agy sends `lastUserInput` and `conversationId`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Harness {
+    #[default]
+    Claude,
+    Agy,
+    Hermes,
+}
+
+impl Harness {
+    pub const NAMES: [&'static str; 3] = ["claude", "agy", "hermes"];
+
+    /// The name in hook.log, the catch-up row and the session state file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Agy => "agy",
+            Harness::Hermes => "hermes",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Harness> {
+        match name {
+            "claude" => Some(Harness::Claude),
+            "agy" => Some(Harness::Agy),
+            "hermes" => Some(Harness::Hermes),
+            _ => None,
+        }
+    }
+}
+
+/// `true` is agy, `false` Claude Code: the `agy` switch callers passed before Hermes.
+impl From<bool> for Harness {
+    fn from(agy: bool) -> Self {
+        if agy { Harness::Agy } else { Harness::Claude }
+    }
+}
+
+/// `run_prompt_hook_json(payload, harness=..., home=..., runner=...)`: the query, items and notice
+/// to inject for this prompt, or None to inject nothing.
 pub fn run_prompt_hook_json(
     payload: &Value,
-    agy: bool,
+    harness: impl Into<Harness>,
     home: Option<&str>,
     runner: Runner,
 ) -> Result<Option<Recall>, SmError> {
+    let harness: Harness = harness.into();
     let started = Instant::now();
     // drop the git time of earlier work on this thread, so the row's git_ms is this run's
     crate::config::take_git_ms();
     let cfg = load_config_value(home)?;
     let home_path = home_dir_for(home)?;
     let home_str = home_path.to_string_lossy().into_owned();
-    let harness = if agy { "agy" } else { "claude" };
-    start_catch_up(&home_path, cfg.get("catch_up"), harness)?;
+    start_catch_up(&home_path, cfg.get("catch_up"), harness.name(), &|n| {
+        std::env::var_os(n)
+    })?;
     let empty_tbl = empty_toml_table();
     let hook_cfg = cfg.get("prompt_hook").unwrap_or(&empty_tbl);
     if !hook_cfg.get("enabled").is_none_or(toml_truthy) {
@@ -1526,7 +1738,7 @@ pub fn run_prompt_hook_json(
         return Ok(None);
     }
     let empty_json_str = Value::String(String::new());
-    let (session_id, session) = if agy {
+    let (session_id, session) = if harness == Harness::Agy {
         let Some(res) = open_agy_session(&home_path, payload, &prompt)? else {
             return Ok(None);
         };
@@ -1540,7 +1752,7 @@ pub fn run_prompt_hook_json(
                 json_get(payload, "transcript_path"),
                 &empty_json_str,
             ));
-            Some(open_session(&home_path, &sid, &tp)?)
+            Some(open_session(&home_path, harness, &sid, &tp)?)
         };
         (sid, sess)
     };
@@ -1572,7 +1784,7 @@ pub fn run_prompt_hook_json(
         ));
     }
     let mut row = Row::new();
-    row.insert("harness".into(), json!(harness));
+    row.insert("harness".into(), json!(harness.name()));
     let short = char_slice(&session_id, None, Some(8));
     row.insert(
         "session".into(),
@@ -1671,6 +1883,7 @@ pub fn run_prompt_hook_json(
             .into_owned()
     };
     let deadline = started + Duration::from_secs_f64(HOOK_BUDGET_S);
+    let store = HookStore::new(home, deadline);
     let limit = match hook_cfg.get("limit") {
         Some(v) if toml_truthy(v) => int_of_val(v).at_key("prompt_hook", "limit")?,
         _ => 4,
@@ -1692,7 +1905,7 @@ pub fn run_prompt_hook_json(
     // and this session's own live item. A store read, so it is timed with the search.
     let skipped = || {
         injected.len() as i64
-            + i64::from(!session_id.is_empty() && has_item_from(home, &own_live, deadline))
+            + i64::from(!session_id.is_empty() && has_item_from(&store, &own_live))
     };
     let projects = toml_or(hook_cfg.get("projects"), &empty_tbl).clone();
     // The store's lock wait ended (at the deadline or at its own cap), or the repo lookup's git
@@ -1719,7 +1932,8 @@ pub fn run_prompt_hook_json(
             row.insert("scopes".into(), json!(matched_scopes));
         }
         let db_started = Instant::now();
-        let found = local_query(
+        let found = local_query_on(
+            store.get(),
             &prompt,
             limit,
             skipped(),
@@ -1853,6 +2067,11 @@ pub fn run_prompt_hook_json(
         Err(e) => return Err(e),
     };
     record_rewrite(&home_path, None, "", &claude_bin, &model, cfg_timeout_opt)?;
+    if !query.is_empty() && !validate_rewritten_query(&query) {
+        // prose in place of a query: the call worked, but no word of it is a search term or
+        // goes into the hint, so the prompt's own keywords stand in
+        return local(&mut row, &notices, "invalid", rewrite_ms);
+    }
     if query.is_empty() {
         return finish(
             &mut row,
@@ -1883,6 +2102,7 @@ pub fn run_prompt_hook_json(
             },
             home,
             cwd: Some(&cwd),
+            store: store.get(),
             ..Default::default()
         };
         run_query(&query, &a, Some(deadline)).map(|items| (items, Vec::new()))
@@ -1892,7 +2112,7 @@ pub fn run_prompt_hook_json(
             &query,
             fetch_limit,
             &matched_scopes,
-            home,
+            &store,
             &cwd,
             deadline,
             min_idf,
@@ -2278,6 +2498,24 @@ mod tests {
             extract_prompt(&json!({"transcript_path": "/nonexistent-sm-r/t"})).unwrap(),
             ""
         );
+        // Hermes `pre_llm_call`: the prompt is `extra.user_message`, after `prompt`
+        assert_eq!(
+            extract_prompt(&json!({"extra": {"user_message": "  hermes asks  "}})).unwrap(),
+            "hermes asks"
+        );
+        assert_eq!(
+            extract_prompt(&json!({"prompt": "cc", "extra": {"user_message": "hermes"}})).unwrap(),
+            "cc"
+        );
+        assert_eq!(
+            extract_prompt(&json!({"extra": {"user_message": " "}, "transcriptPath": tp})).unwrap(),
+            "last one"
+        );
+        assert_eq!(
+            extract_prompt(&json!({"extra": {"user_message": ["x"]}, "user_message": "top"}))
+                .unwrap(),
+            ""
+        );
         assert_eq!(
             extract_prompt(&json!({"transcriptPath": "a\0b"}))
                 .unwrap_err()
@@ -2300,6 +2538,74 @@ mod tests {
         assert_eq!(time_of(&json!(true)), 0.0);
         assert_eq!(strs_of(&json!(["a", 1, "b"])), ["a", "b"]);
         assert_eq!(str_of(&Value::Null), "");
+    }
+
+    #[test]
+    fn validate_rewritten_query_refuses_prose_and_keeps_every_technical_query() {
+        // made-up replies of the kinds a model gave in place of a query
+        for prose in [
+            "Your task is to write a search query for the memory store, not to reply.",
+            "The message is a greeting with no question",
+            "nothing to look up here, so the query should be NONE",
+            "write the search query: loader retry",
+            "Search query for the memory store: loader retry",
+            "it asks me not to reply to the user",
+            "No, this is not a question about stored work",
+            "I am not able to find a topic in that message",
+            "I'm unsure what the message refers to",
+            "Sorry, I need more context to write one",
+            "The user wants the loader fix. It failed twice before.",
+            "loader retry backoff timeout queue worker pool shard replica lag window cache ttl",
+        ] {
+            assert!(!validate_rewritten_query(prose), "{prose}");
+        }
+        for query in [
+            "R6 prune_stale revert",
+            "ACME-1234 catch-up stamp",
+            "rust/src/service/recall.rs clean_query",
+            "--include-history flag sm query",
+            "zebra-loader failover v2.3.1",
+            "20261101-090000-baba-y task log retire",
+            "backup prune auto db sidecar wal shm files keep seven",
+            "e.g. config.toml skip_if_env",
+            "Node.js. Deno. Bun runtime compare",
+            "I/O timeout sqlite busy",
+            "iam role policy drift",
+            "sorry-cypress dashboard flaky",
+            // 12 words, the most a query may hold
+            "loader retry backoff timeout queue worker pool shard replica lag window cache",
+            "x".repeat(200).as_str(),
+        ] {
+            assert!(validate_rewritten_query(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_prose_answer_falls_back_to_local_keywords_and_never_reaches_the_hint() {
+        let h = home("", &[("m_1", "zebra loader failover notes", "")]);
+        let prose = "Your task is to write a search query, so the query should be zebra loader.";
+        let fake = Fake::new(Ok((0, prose)));
+        let got = hook(&h, &fake, "why does the zebra loader failover break?", "").unwrap();
+        assert_eq!(got.fallback, "invalid");
+        assert_eq!(
+            got.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["m_1"]
+        );
+        assert!(!got.query.to_lowercase().contains("task"), "{}", got.query);
+        assert!(got.query.contains("zebra"), "{}", got.query);
+        let r = rows(&h);
+        assert_eq!(field(&r[0], "fallback"), "'invalid'");
+        assert!(!format!("{:?}", r[0]).contains("your task"), "{:?}", r[0]);
+        // the call itself worked: no failure is counted toward a backoff
+        assert!(!Path::new(&h.path).join("hook/backoff.json").exists());
+        // NONE keeps its own path: nothing injected, no fallback
+        let none = Fake::new(Ok((0, "NONE")));
+        assert!(hook(&h, &none, "what is the state of the zebra loader?", "").is_none());
+        let r = rows(&h);
+        assert_eq!(
+            (field(&r[1], "path"), field(&r[1], "fallback")),
+            ("'none'".into(), "-".into())
+        );
     }
 
     #[test]
@@ -2445,8 +2751,59 @@ mod tests {
         assert_eq!(field(&rows(&h)[0], "path"), "'none'");
     }
 
+    /// Step the clock past the failure dedupe window: the last counted failure moves back.
+    fn age_last_failure(h: &Home) {
+        let p = backoff_path(Path::new(&h.path));
+        if p.exists() {
+            let mut b = Backoff::read(&p).unwrap();
+            b.last_failure_at -= FAILURE_DEDUPE_S;
+            b.write(&p).unwrap();
+        }
+    }
+
     #[test]
-    fn two_failures_open_a_backoff_with_one_notice_per_session() {
+    fn a_burst_of_failures_counts_once_and_three_spaced_failures_open_the_backoff() {
+        let h = home("", &[]);
+        let failing = Fake::new(Ok((1, "")));
+        let state = || Backoff::read(&backoff_path(Path::new(&h.path))).unwrap();
+        let started = Instant::now();
+        for n in 0..5 {
+            hook(&h, &failing, &format!("why does loader {n} fail?"), "");
+        }
+        assert!(
+            started.elapsed().as_secs_f64() < FAILURE_DEDUPE_S,
+            "the burst must fit the window"
+        );
+        assert_eq!((state().failures, state().until), (1, 0.0));
+        assert_eq!(
+            failing.calls.borrow().len(),
+            5,
+            "each hook of the burst still asks the model"
+        );
+        for want in [2, 3] {
+            age_last_failure(&h);
+            hook(&h, &failing, "why does the loader fail?", "");
+            assert_eq!(state().failures, want);
+        }
+        assert!(state().until > clock::now_epoch());
+        hook(&h, &failing, "why does the loader fail again?", "");
+        assert_eq!(failing.calls.borrow().len(), 7);
+        let fallbacks: Vec<String> = rows(&h).iter().map(|r| field(r, "fallback")).collect();
+        assert_eq!(fallbacks[..7], ["'error'"; 7]);
+        assert_eq!(fallbacks[7], "'backoff'");
+        // a state file from before `last_failure_at` counts its next failure
+        Backoff {
+            failures: 2,
+            ..Default::default()
+        }
+        .write(&backoff_path(Path::new(&h.path)))
+        .unwrap();
+        hook(&h, &failing, "why does the loader fail at last?", "");
+        assert_eq!(state().failures, 3);
+    }
+
+    #[test]
+    fn three_spaced_failures_open_a_backoff_with_one_notice_per_session() {
         let h = home("", &[("m_1", "zebra loader fail notes", "")]);
         let failing = Fake::new(Ok((1, "")));
         let first = hook(&h, &failing, "why does the zebra loader fail?", "s-one");
@@ -2456,6 +2813,13 @@ mod tests {
                 .map(|r| (r.fallback.as_str(), r.notice.as_str())),
             Some(("error", ""))
         );
+        age_last_failure(&h);
+        // the session already holds m_1 and no backoff is open yet: nothing to inject
+        assert_eq!(
+            hook(&h, &failing, "why does the zebra loader fail?", "s-one"),
+            None
+        );
+        age_last_failure(&h);
         let second = hook(&h, &failing, "why does the zebra loader fail?", "s-one").unwrap();
         let end = clock::strftime_hm(
             &clock::localtime(Some(
@@ -2469,7 +2833,7 @@ mod tests {
         assert_eq!(
             second.notice,
             format!(
-                "sm recall: the query model failed twice in a row (claude exited 1: boom), so local keywords stand in until {end} (10-minute backoff). Fix: put `claude` on PATH or set [prompt_hook] claude_bin; to use local keywords only, set [prompt_hook] model = \"none\"."
+                "sm recall: the query model failed three times in a row (claude exited 1: boom), so local keywords stand in until {end} (10-minute backoff). Fix: put `claude` on PATH or set [prompt_hook] claude_bin; to use local keywords only, set [prompt_hook] model = \"none\"."
             )
         );
         // in the window: no model call, no second notice, and the session already holds m_1
@@ -2477,7 +2841,7 @@ mod tests {
             hook(&h, &failing, "why does the zebra loader fail?", "s-one"),
             None
         );
-        assert_eq!(failing.calls.borrow().len(), 2);
+        assert_eq!(failing.calls.borrow().len(), 3);
         let other = hook(&h, &failing, "why does the zebra loader fail?", "s-two").unwrap();
         assert_eq!((other.fallback.as_str(), other.items.len()), ("backoff", 1));
         assert!(
@@ -2486,12 +2850,12 @@ mod tests {
                 .starts_with("sm recall: the query model failed")
         );
         let r = rows(&h);
-        assert_eq!(field(&r[2], "fallback"), "'backoff'");
-        assert_eq!(field(&r[2], "error"), "-");
+        assert_eq!(field(&r[3], "fallback"), "'backoff'");
+        assert_eq!(field(&r[3], "error"), "-");
         // a good answer after the window clears the state file
         let state = backoff_path(Path::new(&h.path));
         Backoff {
-            failures: 2,
+            failures: 3,
             until: 1.0,
             ..Default::default()
         }
@@ -2514,12 +2878,15 @@ mod tests {
     fn a_timeout_streak_keeps_its_cause_and_its_own_notice() {
         let h = home("", &[]);
         let slow = Fake::new(Err("timeout"));
-        hook(&h, &slow, "why does the loader time out?", "s");
+        for _ in 0..2 {
+            hook(&h, &slow, "why does the loader time out?", "s");
+            age_last_failure(&h);
+        }
         let notice = hook(&h, &slow, "why does the loader time out?", "s")
             .unwrap()
             .notice;
         assert!(notice.starts_with(
-            "sm recall: the query model timed out twice in a row, so local keywords stand in until "
+            "sm recall: the query model timed out three times in a row, so local keywords stand in until "
         ));
         assert!(notice.ends_with(" (10-minute backoff); then sm tries the model again."));
         assert_eq!(
@@ -2535,6 +2902,7 @@ mod tests {
         // an OSError after a timeout makes the streak an error streak
         let h2 = home("", &[]);
         hook(&h2, &slow, "why does the loader time out?", "");
+        age_last_failure(&h2);
         hook(
             &h2,
             &Fake::new(Err("os")),
@@ -2779,6 +3147,96 @@ mod tests {
         );
     }
 
+    fn catch_up_cfg(text: &str) -> toml::Value {
+        toml::from_str::<toml::Value>(text)
+            .unwrap()
+            .get("catch_up")
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn skips_catch_up_reads_its_switch_and_the_named_vars() {
+        let named = catch_up_cfg("[catch_up]\nskip_if_env = [\"MY_WRAPPER\", \"OTHER_RUN\"]\n");
+        let skips = |cfg: Option<&toml::Value>, vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            skips_catch_up(cfg, &move |n: &str| {
+                vars.iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            })
+            .unwrap()
+        };
+        for v in ["1", "yes", "true", "FALSEY", "00"] {
+            assert!(
+                skips(None, &[("SM_SKIP_CATCHUP", v)]),
+                "SM_SKIP_CATCHUP={v}"
+            );
+        }
+        for v in ["", "0", "false", "False", "FALSE"] {
+            assert!(
+                !skips(None, &[("SM_SKIP_CATCHUP", v)]),
+                "SM_SKIP_CATCHUP={v}"
+            );
+        }
+        assert!(!skips(None, &[]));
+        assert!(!skips(Some(&named), &[]));
+        assert!(skips(Some(&named), &[("OTHER_RUN", "1")]));
+        assert!(
+            skips(Some(&named), &[("MY_WRAPPER", "false")]),
+            "only \"\" and \"0\" keep it"
+        );
+        assert!(!skips(
+            Some(&named),
+            &[("MY_WRAPPER", "0"), ("OTHER_RUN", "")]
+        ));
+        assert!(
+            !skips(Some(&named), &[("UNNAMED", "1")]),
+            "an unnamed var is not read"
+        );
+        for bad in ["[\"\"]", "[\"X\", 1]", "[[\"X\"]]", "5"] {
+            let cfg = catch_up_cfg(&format!("[catch_up]\nskip_if_env = {bad}\n"));
+            let e = skips_catch_up(Some(&cfg), &|_: &str| None).unwrap_err();
+            assert_eq!(
+                e.python_text(),
+                "ValueError: [catch_up] skip_if_env: the value must be a list of non-empty strings",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skip_env_var_starts_no_catch_up_and_touches_no_stamp() {
+        let d = tempfile::tempdir().unwrap();
+        let stamp = d.path().join("hook").join("catchup.stamp");
+        let forced = |n: &str| (n == "SM_SKIP_CATCHUP").then(|| "1".into());
+        start_catch_up(d.path(), None, "claude", &forced).unwrap();
+        assert!(!stamp.exists() && !d.path().join("hook").exists());
+        let cfg = catch_up_cfg("[catch_up]\nskip_if_env = [\"MY_WRAPPER\"]\n");
+        let named = |n: &str| (n == "MY_WRAPPER").then(|| "on".into());
+        start_catch_up(d.path(), Some(&cfg), "hermes", &named).unwrap();
+        assert!(!stamp.exists());
+        // an old stamp keeps its time: a skipped hook never counts as a start
+        std::fs::create_dir_all(d.path().join("hook")).unwrap();
+        std::fs::write(&stamp, "").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        start_catch_up(d.path(), None, "agy", &forced).unwrap();
+        assert_eq!(std::fs::metadata(&stamp).unwrap().modified().unwrap(), old);
+        assert!(
+            !d.path().join("hook.log").exists(),
+            "a skip logs no catch-up error"
+        );
+    }
+
     #[test]
     fn agy_recalls_once_per_prompt_in_a_conversation() {
         let h = home("", &[("m_1", "zebra loader fail notes", "")]);
@@ -2802,6 +3260,53 @@ mod tests {
         assert!(go("and the zebra loader retry?").is_some());
         assert_eq!(fake.calls.borrow().len(), 2);
         assert_eq!(field(&rows(&h)[0], "harness"), "'agy'");
+    }
+
+    #[test]
+    fn hermes_keeps_its_own_session_state_and_log_name() {
+        let h = home("", &[("m_1", "zebra loader fail notes", "")]);
+        let fake = Fake::new(Ok((0, "zebra")));
+        let run = |c: &[String], i: &str, tm: f64, e: &[(&str, &str)], w: Option<&str>| {
+            fake.run(c, i, tm, e, w)
+        };
+        // Hermes's `pre_llm_call` payload: the prompt sits under `extra`, with no `prompt` key.
+        let hermes = json!({
+            "hook_event_name": "pre_llm_call",
+            "session_id": "s-h1",
+            "cwd": "/nonexistent-sm-r2",
+            "extra": {"user_message": " why does the zebra loader fail? ", "is_first_turn": true},
+        });
+        let claude = json!({"prompt": "why does the zebra loader fail?", "session_id": "s-h1"});
+        let go = |harness: Harness| {
+            let p = if harness == Harness::Hermes {
+                &hermes
+            } else {
+                &claude
+            };
+            run_prompt_hook_json(p, harness, Some(&h.path), &run)
+                .unwrap()
+                .map(|r| r.items.len())
+        };
+        let state = |name: &str| {
+            std::path::Path::new(&h.path)
+                .join("hook")
+                .join(format!("{name}-{}.json", &sha_hex("s-h1")[..16]))
+        };
+        assert_eq!(go(Harness::Hermes), Some(1));
+        assert!(state("hermes").is_file());
+        assert!(!state("claude").exists());
+        assert_eq!(field(&rows(&h)[0], "harness"), "'hermes'");
+        // The same session id under Claude Code is another session: its item is not yet shown.
+        assert_eq!(go(Harness::Claude), Some(1));
+        assert!(state("claude").is_file());
+        // Back in Hermes, the item shown there is not shown again.
+        assert_eq!(go(Harness::Hermes), Some(0));
+        assert_eq!(field(&rows(&h)[1], "harness"), "'claude'");
+        assert_eq!(
+            Harness::NAMES.map(|n| Harness::from_name(n).unwrap().name()),
+            Harness::NAMES
+        );
+        assert_eq!(Harness::from_name("codex"), None);
     }
 
     #[test]

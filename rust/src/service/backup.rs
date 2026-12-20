@@ -141,12 +141,14 @@ pub fn run_backup_keep(keep: Option<usize>, home: Option<&str>) -> Result<Backup
     let mut deleted = Vec::new();
     for old in &found[..cut] {
         // A run of the same second may have deleted it first.
-        match std::fs::remove_file(old) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(SmError::from_io(&e, Some(old)));
-            }
-            _ => deleted.push(old.to_string_lossy().into_owned()),
+        remove_if_there(old)?;
+        // An open of the copy (sqlite3, sm doctor on it) can leave its WAL sidecars behind.
+        for suffix in ["-wal", "-shm"] {
+            let mut side = old.clone().into_os_string();
+            side.push(suffix);
+            remove_if_there(Path::new(&side))?;
         }
+        deleted.push(old.to_string_lossy().into_owned());
     }
     Ok(BackupResult {
         path: dest.to_string_lossy().into_owned(),
@@ -154,6 +156,14 @@ pub fn run_backup_keep(keep: Option<usize>, home: Option<&str>) -> Result<Backup
         items,
         deleted,
     })
+}
+
+/// Delete `path`; one that is already gone is no error.
+fn remove_if_there(path: &Path) -> Result<(), SmError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SmError::from_io(&e, Some(path))),
+        _ => Ok(()),
+    }
 }
 
 /// `run_backup(keep=..., home=...)`: `keep` is the integer text of `--keep` or `[backup] keep`; a
@@ -269,12 +279,22 @@ mod tests {
         let olds: Vec<String> = (1..8)
             .map(|d| format!("memory-2026010{d}-000000-auto.db"))
             .collect();
+        // A kept copy keeps its sidecar; the pruned copy's sidecars go with it.
         let others = [
             "memory-20260101-000000-pre-refs.db",
-            "memory-20260101-000000-auto.db-wal",
+            "memory-20260102-000000-auto.db-wal",
             "config-x.toml",
         ];
-        for n in olds.iter().map(String::as_str).chain(others) {
+        let pruned_sidecars = [
+            "memory-20260101-000000-auto.db-wal",
+            "memory-20260101-000000-auto.db-shm",
+        ];
+        for n in olds
+            .iter()
+            .map(String::as_str)
+            .chain(others)
+            .chain(pruned_sidecars)
+        {
             std::fs::write(format!("{bdir}/{n}"), b"").unwrap();
         }
         let res = run_backup("7", Some(&h)).unwrap();

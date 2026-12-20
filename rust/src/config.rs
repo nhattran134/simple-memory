@@ -70,6 +70,7 @@ pub fn defaults_value() -> toml::Value {
             tbl(vec![
                 ("enabled", toml::Value::Boolean(true)),
                 ("interval_minutes", int(10)),
+                ("skip_if_env", toml::Value::Array(vec![])),
             ]),
         ),
         (
@@ -168,6 +169,10 @@ pub const NOTES: &[(&str, &str)] = &[
     (
         "catch_up",
         "The prompt hook starts `sm import catch-up` in the background at most this often.",
+    ),
+    (
+        "catch_up.skip_if_env",
+        "Env var names: when one is set to a value other than \"\" or \"0\", the hook starts no catch-up (SM_SKIP_CATCHUP=1 always does).",
     ),
     (
         "upkeep",
@@ -1383,6 +1388,7 @@ mod tests {
             [
                 "repos.roots",
                 "prompt_hook.extra_stopwords",
+                "catch_up.skip_if_env",
                 "upkeep.tasklog_roots",
                 "upkeep.handoff_dirs",
                 "query.default_bias"

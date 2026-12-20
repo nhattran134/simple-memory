@@ -1460,10 +1460,15 @@ pub fn supersede_item(conn: &Connection, old_id: &str, new_id: &str) -> Result<(
     })
 }
 
-/// `fill_refs(conn, dry_run=...)`: refs_empty_before, refs_changed, refs_empty_after.
+/// `fill_refs(conn, dry_run=...)`: refs_empty_before, refs_changed, refs_empty_after, over the
+/// active items: it keeps the refs an item has and adds new ones; superseded or retired rows
+/// stay as they are.
 pub fn fill_refs(conn: &Connection, dry_run: bool) -> Result<IndexMap<&'static str, i64>, SmError> {
     transaction(conn, None, |conn| {
-        let mut stmt = conn.prepare("SELECT id, refs, title, body, evidence, source FROM items")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, refs, title, body, evidence, source FROM items \
+             WHERE status = 'active'",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -2470,6 +2475,18 @@ mod tests {
         assert_eq!(fill_refs(&conn, false).unwrap(), want(2, 1, 1));
         assert_eq!(get_item(&conn, "m_1").unwrap().unwrap().refs, "XYZ7 QRS3");
         assert_eq!(fill_refs(&conn, false).unwrap(), want(1, 0, 1));
+
+        // A superseded row with no refs is left alone; an active row keeps its refs and gains new.
+        put_item(&conn, &it("m_3", "r", "names ABC9", "decided"), None).unwrap();
+        put_item(&conn, &it("m_4", "r", "names DEF8", "decided"), None).unwrap();
+        conn.execute("UPDATE items SET refs = '' WHERE id = 'm_3'", [])
+            .unwrap();
+        conn.execute("UPDATE items SET refs = 'KEPT1' WHERE id = 'm_4'", [])
+            .unwrap();
+        supersede_item(&conn, "m_3", "m_4").unwrap();
+        assert_eq!(fill_refs(&conn, false).unwrap(), want(1, 1, 1));
+        assert_eq!(get_item(&conn, "m_3").unwrap().unwrap().refs, "");
+        assert_eq!(get_item(&conn, "m_4").unwrap().unwrap().refs, "KEPT1 DEF8");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::error::SmError;
 use crate::service::backup::{auto_backups, backup_age_hours};
 use crate::service::upkeep::{STALE_DAYS, STALE_TAGS, run_stale};
 use crate::service::usage::USAGE_LOG;
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::search::{Filters, count_scope};
 use crate::store::stats::{item_labels, store_counts};
 
@@ -438,7 +438,7 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
         .collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top.truncate(NEVER_OPENED_TOP);
-    let conn = connect(&db_path_for(Some(&h_str))?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(Some(&h_str))?.to_string_lossy(), None)?;
     let store = store_counts(&conn)?;
     let paths = scopes_val(&load_config_value(Some(&h_str))?)?;
     let active_in = |p: &[&str]| -> Result<i64, SmError> {
@@ -603,6 +603,7 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::connect::connect;
 
     #[test]
     fn days_must_be_in_range() {

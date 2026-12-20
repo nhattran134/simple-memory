@@ -1734,7 +1734,7 @@ fn dispatched_agy_run_gets_no_card() {
 }
 
 #[test]
-fn agy_needs_min_prompts_and_idle_time_and_maps_no_path_to_unassigned() {
+fn agy_needs_min_prompts_and_idle_time_and_counts_no_path_as_unmapped() {
     let env = Env::new();
     env.agy_config();
     let t = now_epoch() - 2.0 * HOUR;
@@ -1746,7 +1746,7 @@ fn agy_needs_min_prompts_and_idle_time_and_maps_no_path_to_unassigned() {
     ));
     few.push(json!({"type": "GENERIC", "created_at": AGY_TS, "content": "[main def5678] x"}));
     env.agy(AGY_A, &few, t);
-    // 5 prompts naming no repo path: a card in unassigned
+    // 5 prompts naming no repo path: unmapped, as a Claude session with no repo, never a card
     env.agy(AGY_B, &agy_rows(5, "home", &["/etc/hosts"]), t);
     // still in use
     env.agy(SID_C, &agy_rows(9, "busy", &[]), now_epoch() - 600.0);
@@ -1755,8 +1755,7 @@ fn agy_needs_min_prompts_and_idle_time_and_maps_no_path_to_unassigned() {
         out.lines().collect::<Vec<_>>(),
         [
             "import sessions (dry-run): scanned=2 unchanged=0 active=1 headless=0 light=1 \
-             covered=0 unmapped=0 candidates=1 carded=0 plain=0 unreadable=0",
-            "  repo unassigned: 1",
+             covered=0 unmapped=1 candidates=0 carded=0 plain=0 unreadable=0",
         ],
         "{err}"
     );
@@ -1803,7 +1802,9 @@ fn agy_conversation_that_ran_sm_put_or_is_named_by_an_item_is_covered() {
 #[test]
 fn agy_work_after_an_item_needs_min_prompts_of_its_own() {
     let env = Env::new();
-    env.agy_config();
+    // a path in beta: an agy conversation no path maps counts as unmapped
+    let beta = env.agy_config().join("beta/a.py");
+    let beta = beta.to_str().unwrap();
     let t = now_epoch() - 2.0 * HOUR;
     let at = |rows: Vec<Value>, ts: &str| -> Vec<Value> {
         rows.into_iter()
@@ -1814,12 +1815,12 @@ fn agy_work_after_an_item_needs_min_prompts_of_its_own() {
             .collect()
     };
     // A: 5 prompts, an item up to 09:00, 5 more prompts at 10:00: a card of the later part
-    let mut a = at(agy_rows(5, "early", &[]), "2027-01-15T08:00:00Z");
-    a.extend(at(agy_rows(5, "late", &[]), "2027-01-15T10:00:00Z"));
+    let mut a = at(agy_rows(5, "early", &[beta]), "2027-01-15T08:00:00Z");
+    a.extend(at(agy_rows(5, "late", &[beta]), "2027-01-15T10:00:00Z"));
     env.agy(AGY_A, &a, t);
     // B: an item up to 09:00, then 1 prompt and a commit: covered
-    let mut b = at(agy_rows(5, "early", &[]), "2027-01-15T08:00:00Z");
-    let mut late = agy_rows(1, "late", &[]);
+    let mut b = at(agy_rows(5, "early", &[beta]), "2027-01-15T08:00:00Z");
+    let mut late = agy_rows(1, "late", &[beta]);
     late.push(agy_step(
         "",
         &[("run_command", "CommandLine", "git commit -m y")],
@@ -1856,7 +1857,7 @@ fn agy_work_after_an_item_needs_min_prompts_of_its_own() {
 #[test]
 fn agy_commit_in_a_cut_command_counts_from_the_full_output_file_in_its_steps_folder() {
     let env = Env::new();
-    env.agy_config();
+    let beta = env.agy_config().join("beta/a.py");
     let generated = env.agy_root().join(AGY_A).join(".system_generated");
     let output = generated.join("steps/9/output.txt");
     common::write(&output, "Total 3\r\n[main abc1234] cut commit\r\n");
@@ -1871,7 +1872,7 @@ fn agy_commit_in_a_cut_command_counts_from_the_full_output_file_in_its_steps_fol
              find the full output in a file at file://{file}.\n\nHere is a preview:\nTotal 3"
         )
     };
-    let mut rows = agy_rows(5, "cut", &[]);
+    let mut rows = agy_rows(5, "cut", &[beta.to_str().unwrap()]);
     // agy keeps the head of a long argument, still JSON-escaped, and a marker
     let cut = format!("{}\n<truncated 1928 bytes>", r#""set -e\necho one"#);
     rows.push(
@@ -1914,7 +1915,7 @@ fn agy_commit_in_a_cut_command_counts_from_the_full_output_file_in_its_steps_fol
 #[test]
 fn agy_full_output_through_a_symlink_or_past_the_size_cap_is_not_read() {
     let env = Env::new();
-    env.agy_config();
+    let beta = env.agy_config().join("beta/a.py");
     let generated = env.agy_root().join(AGY_A).join(".system_generated");
     // steps/9 links to a folder outside the conversation
     let outside = env.tmp.join("secret");
@@ -1931,7 +1932,7 @@ fn agy_full_output_through_a_symlink_or_past_the_size_cap_is_not_read() {
         "created_at": AGY_TS, "content": format!("The tool's output was truncated due to being \
         too long. You can find the full output in a file at file://{file}.\n\nHere is a preview:\nx")})
     };
-    let mut rows = agy_rows(5, "link", &[]);
+    let mut rows = agy_rows(5, "link", &[beta.to_str().unwrap()]);
     rows.push(agy_step(
         "",
         &[("run_command", "CommandLine", "git commit -m a")],

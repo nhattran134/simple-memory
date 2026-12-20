@@ -169,6 +169,7 @@ impl QueryOwned {
             extra_scopes: StrList::None,
             home: None,
             cwd: None,
+            store: None,
         }
     }
 }
@@ -548,7 +549,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         r => r?,
     };
     if !repo.is_empty() && !lookup.all_repos {
-        let conn = crate::store::connect::connect(
+        let conn = crate::store::connect::connect_readonly(
             &crate::config::db_path_for(None)?.to_string_lossy(),
             None,
         )?;
@@ -585,6 +586,11 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         ("format", text(str_arg(m, "format"))),
         ("limit", limit_text.0.clone()),
         ("all", bool_arg(m, "all_repos").to_string()),
+        ("in", text(&owned.scopes)),
+        (
+            "include_history",
+            bool_arg(m, "include_history").to_string(),
+        ),
     ];
     log_usage("query", &ids, lookup.repo.as_deref(), &flags, None)?;
     Ok(0)

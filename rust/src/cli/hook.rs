@@ -6,7 +6,7 @@ use clap::ArgMatches;
 use serde_json::json;
 
 use crate::cli::CliOut;
-use crate::cli::args::bool_arg;
+use crate::cli::args::{bool_arg, str_arg};
 use crate::cli::query::{
     HOOK_REFS_CHARS, HOOK_TITLE_CHARS, compact_refs, refs_without_source, shlex_quote,
 };
@@ -17,7 +17,7 @@ use crate::core::json::{dumps_spaced, loads_lenient};
 use crate::core::rank::clip;
 use crate::core::text::collapse_ws;
 use crate::error::SmError;
-use crate::service::recall::{Runner, run_prompt_hook_json, subprocess_run};
+use crate::service::recall::{Harness, Runner, run_prompt_hook_json, subprocess_run};
 
 /// One short line per item.
 pub fn format_recall_lines(items: &[Item]) -> String {
@@ -64,7 +64,7 @@ fn read_stdin() -> Result<String, SmError> {
 /// `SM_PROMPT_HOOK=1`. The payload is still parsed, and nothing else runs, catch-up included.
 pub fn hook_context(
     stdin: &str,
-    agy: bool,
+    harness: impl Into<Harness>,
     home: Option<&str>,
     runner: Runner,
     off: bool,
@@ -79,7 +79,7 @@ pub fn hook_context(
     if off {
         return Ok(String::new());
     }
-    let Some(found) = run_prompt_hook_json(&payload, agy, home, runner)? else {
+    let Some(found) = run_prompt_hook_json(&payload, harness, home, runner)? else {
         return Ok(String::new());
     };
     let mut parts = Vec::new();
@@ -108,16 +108,16 @@ pub fn hook_context(
 
 /// Recall is off for `SM_PROMPT_HOOK=0`, and for a headless Claude Code run (`claude -p` or the
 /// SDK set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) unless `SM_PROMPT_HOOK=1` turns it on. The
-/// entrypoint describes Claude Code only, so an agy hook (`agy`) ignores one it inherited.
+/// entrypoint describes Claude Code only, so an agy or Hermes hook ignores one it inherited.
 pub fn recall_off(
     switch: Option<&std::ffi::OsStr>,
     entrypoint: Option<&std::ffi::OsStr>,
-    agy: bool,
+    harness: impl Into<Harness>,
 ) -> bool {
     match switch.and_then(|v| v.to_str()) {
         Some("0") => true,
         Some("1") => false,
-        _ if agy => false,
+        _ if harness.into() != Harness::Claude => false,
         _ => entrypoint
             .and_then(|v| v.to_str())
             .is_some_and(|e| e.starts_with("sdk")),
@@ -125,48 +125,61 @@ pub fn recall_off(
 }
 
 /// Always exit 0 with valid hook output.
-pub fn hook_prompt(agy: bool, out: &mut CliOut) -> Result<i32, SmError> {
+pub fn hook_prompt(harness: Harness, out: &mut CliOut) -> Result<i32, SmError> {
     // the one read of the off switch, so nothing below depends on the caller's environment
     let off = recall_off(
         std::env::var_os("SM_PROMPT_HOOK").as_deref(),
         std::env::var_os("CLAUDE_CODE_ENTRYPOINT").as_deref(),
-        agy,
+        harness,
     );
-    let context =
-        match read_stdin().and_then(|text| hook_context(&text, agy, None, &subprocess_run, off)) {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = collapse_ws(&e.msg);
-                // A config.toml that does not load turns recall off: say so where the agent reads.
-                if load_config_value(None).err().as_ref() == Some(&e) {
-                    out.eprint(&format!("sm hook: {msg}"))?;
-                    format!("sm recall is off: {msg}")
-                } else {
-                    out.eprint(&format!("sm hook: {}", super::take_chars(&msg, 200)))?;
-                    String::new()
-                }
+    let context = match read_stdin()
+        .and_then(|text| hook_context(&text, harness, None, &subprocess_run, off))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = collapse_ws(&e.msg);
+            // A config.toml that does not load turns recall off: say so where the agent reads.
+            if load_config_value(None).err().as_ref() == Some(&e) {
+                out.eprint(&format!("sm hook: {msg}"))?;
+                format!("sm recall is off: {msg}")
+            } else {
+                out.eprint(&format!("sm hook: {}", super::take_chars(&msg, 200)))?;
+                String::new()
             }
-        };
-    if agy {
-        let steps = if context.is_empty() {
-            vec![]
-        } else {
-            vec![json!({"ephemeralMessage": context})]
-        };
-        out.print(&dumps_spaced(&json!({"injectSteps": steps})))?;
-    } else if !context.is_empty() {
-        out.print(&dumps_spaced(&json!({
+        }
+    };
+    match harness {
+        Harness::Agy => {
+            let steps = if context.is_empty() {
+                vec![]
+            } else {
+                vec![json!({"ephemeralMessage": context})]
+            };
+            out.print(&dumps_spaced(&json!({"injectSteps": steps})))?;
+        }
+        _ if context.is_empty() => {}
+        // Hermes `pre_llm_call` reads a top-level `context`
+        Harness::Hermes => out.print(&dumps_spaced(&json!({"context": context})))?,
+        Harness::Claude => out.print(&dumps_spaced(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
                 "additionalContext": context,
             }
-        })))?;
+        })))?,
     }
     Ok(0)
 }
 
+/// `--harness` names the harness; `--agy` is the older spelling of `--harness agy`.
+pub fn harness_of(m: &ArgMatches) -> Harness {
+    if bool_arg(m, "agy") {
+        return Harness::Agy;
+    }
+    Harness::from_name(str_arg(m, "harness")).unwrap_or_default()
+}
+
 pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
-    hook_prompt(bool_arg(m, "agy"), out)
+    hook_prompt(harness_of(m), out)
 }
 
 #[cfg(test)]
@@ -364,6 +377,21 @@ mod tests {
         assert!(
             !agy_off(None, Some("sdk-cli")),
             "an agy hook under a headless parent keeps recall"
+        );
+        let hermes_off = |switch: Option<&str>, entry: Option<&str>| {
+            recall_off(
+                switch.map(OsStr::new),
+                entry.map(OsStr::new),
+                Harness::Hermes,
+            )
+        };
+        assert!(
+            !hermes_off(None, Some("sdk-cli")),
+            "a Hermes hook under a headless parent keeps recall"
+        );
+        assert!(
+            hermes_off(Some("0"), None),
+            "SM_PROMPT_HOOK=0 is off for Hermes too"
         );
         assert!(
             agy_off(Some("0"), Some("cli")),

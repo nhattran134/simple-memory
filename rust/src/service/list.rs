@@ -11,7 +11,7 @@ use crate::error::SmError;
 use crate::service::query::{
     JSON_SNIPPET_CHARS, MAX_OTHER_REPOS, StrList, item_text, item_tokens, split_list,
 };
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::search::{Filters, StatusFilter, list_items, list_other_repos};
 
 pub const DEFAULT_LIST_LIMIT: i64 = 20;
@@ -126,7 +126,7 @@ pub fn run_list(a: &ListArgs) -> Result<ListPage, SmError> {
         until_exclusive,
     };
 
-    let conn = connect(&db_path_for(a.home)?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(a.home)?.to_string_lossy(), None)?;
     let res = list_items(&conn, &filters, a.limit, a.offset)?;
     let other_repos = if res.total == 0
         && !all_repos
@@ -223,6 +223,7 @@ pub fn list_json(page: &ListPage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::connect::connect;
     use crate::store::items::put_item;
 
     #[test]
