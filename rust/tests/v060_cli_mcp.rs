@@ -601,7 +601,11 @@ fn update_uses_curl_and_npm_stubs_writes_cache_and_handles_offline() {
     );
     assert_eq!(
         (code, out.as_str(), err.as_str()),
-        (0, "simple-memory 0.10.0 is up to date (latest: 0.10.0)\n", "")
+        (
+            0,
+            "simple-memory 0.10.0 is up to date (latest: 0.10.0)\n",
+            ""
+        )
     );
     let cache: Value = serde_json::from_str(
         &std::fs::read_to_string(fx.home().join("update-check.json")).unwrap(),
