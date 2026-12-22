@@ -575,6 +575,7 @@ fn a_bad_scopes_table_fails_only_the_commands_that_read_scopes() {
         .env("HOME", home.parent().unwrap())
         .env("SIMPLE_MEMORY_HOME", &home)
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

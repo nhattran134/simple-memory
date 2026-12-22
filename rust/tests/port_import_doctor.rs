@@ -3422,7 +3422,7 @@ fn handoff_missing_repo_never_inserts_unassigned_over_known_repo() {
         (1, Some(1))
     );
 
-    // 2) Hide alpha so RepoRoots::scan can no longer see it (simulating netjail deny_read_paths).
+    // 2) Hide alpha so RepoRoots::scan can no longer see it (simulating a sandbox read deny).
     std::fs::remove_dir_all(&alpha).unwrap();
 
     // Verify the probe itself proves the degraded scan parses this handoff as unassigned.

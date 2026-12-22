@@ -27,6 +27,7 @@ use std::io::{self, Write};
 use clap::ArgMatches;
 
 use crate::cli::args::Exit;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 
 enum OutInner {
@@ -179,7 +180,7 @@ impl CliOut {
         let code = match self.stdout_err.take() {
             Some(e) => {
                 if !self.error_told {
-                    let _ = self.eprint(&format!("error: {}", one_line(&e.msg)));
+                    let _ = self.eprint(&format!("error: {}", collapse_ws(&e.msg)));
                 }
                 1
             }
@@ -243,10 +244,10 @@ pub fn run(args: &[String], out: &mut CliOut) -> i32 {
 /// stderr line. Both exit 1.
 fn report_error(e: &SmError, out: &mut CliOut) -> i32 {
     if caught(e) {
-        let _ = out.eprint(&format!("error: {}", one_line(&e.msg)));
+        let _ = out.eprint(&format!("error: {}", collapse_ws(&e.msg)));
         if crate::service::doctor::is_damaged(e) {
             let steps = crate::service::doctor::restore_steps(None)
-                .unwrap_or_else(|e2| vec![format!("error: {}", one_line(&e2.msg))]);
+                .unwrap_or_else(|e2| vec![format!("error: {}", collapse_ws(&e2.msg))]);
             for line in steps {
                 let _ = out.eprint(&line);
             }
@@ -306,11 +307,6 @@ fn caught(e: &SmError) -> bool {
         e.base,
         Base::Value | Base::Key | Base::Type | Base::Os | Base::Sqlite
     )
-}
-
-/// Collapse whitespace runs onto one line.
-fn one_line(msg: &str) -> String {
-    msg.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The name the traceback's last line gives: `module.Class` outside builtins

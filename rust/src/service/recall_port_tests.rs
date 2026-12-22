@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use serde_json::{Value as Json, json};
 
 use super::*;
+use crate::core::text::collapse_ws;
 use crate::service::capture::{Run, run_process};
 use crate::service::put::{PutArgs, run_put};
 use crate::store::connect::connect;
@@ -277,7 +278,18 @@ fn shift_window(h: &PyHome, secs: f64) {
     let p = PathBuf::from(backoff_file(h));
     let mut b = Backoff::read(&p).unwrap();
     b.until -= secs;
+    b.last_failure_at -= secs;
     b.write(&p).unwrap();
+}
+
+/// The clock steps past the failure dedupe window: the next failure counts. No state, no step.
+fn age_failure(h: &PyHome) {
+    if std::path::Path::new(&backoff_file(h)).exists() {
+        let p = PathBuf::from(backoff_file(h));
+        let mut b = Backoff::read(&p).unwrap();
+        b.last_failure_at -= FAILURE_DEDUPE_S;
+        b.write(&p).unwrap();
+    }
 }
 
 /// `time.strftime("%H:%M", time.localtime(t))`.
@@ -292,7 +304,7 @@ fn one_of_until(got: &str, make: impl Fn(&str) -> String, before: f64, after: f6
     assert!(got == a || got == b, "{got:?} is neither {a:?} nor {b:?}");
 }
 
-const ERROR_NOTICE_PRE: &str = "sm recall: the query model failed twice in a row";
+const ERROR_NOTICE_PRE: &str = "sm recall: the query model failed three times in a row";
 const ERROR_NOTICE_POST: &str = "(10-minute backoff). Fix: put `claude` on PATH or set [prompt_hook] claude_bin; to use local keywords only, set [prompt_hook] model = \"none\".";
 
 fn error_notice(paren: &str, end: &str) -> String {
@@ -301,7 +313,7 @@ fn error_notice(paren: &str, end: &str) -> String {
 
 fn timeout_notice(end: &str) -> String {
     format!(
-        "sm recall: the query model timed out twice in a row, so local keywords stand in until {end} (10-minute backoff); then sm tries the model again."
+        "sm recall: the query model timed out three times in a row, so local keywords stand in until {end} (10-minute backoff); then sm tries the model again."
     )
 }
 
@@ -1323,23 +1335,24 @@ fn failing_cases() -> Vec<FailingCase> {
 }
 
 #[test]
-fn two_failures_in_a_row_skip_the_model_for_ten_minutes() {
-    // test_two_failures_in_a_row_skip_the_model_for_ten_minutes (params: timeout, error).
-    // Clock +599 s and +2 s: the window has 600 s, so the next prompt is inside it, then
-    // `shift_window` moves `until` 601 s earlier.
+fn three_spaced_failures_in_a_row_skip_the_model_for_ten_minutes() {
+    // test_two_failures_in_a_row_skip_the_model_for_ten_minutes (params: timeout, error), at
+    // three failures each past the dedupe window. Clock +599 s and +2 s: the window has 600 s,
+    // so the next prompt is inside it, then `shift_window` moves `until` 601 s earlier.
     for (cause, make) in failing_cases() {
         let h = py_home();
         let failing = make();
-        assert_eq!(
-            [
-                prompt(&h, &failing).unwrap().fallback,
-                prompt(&h, &failing).unwrap().fallback
-            ],
-            [cause, cause]
-        );
-        assert_eq!(failing.n(), 2);
+        let fallbacks: Vec<String> = (0..3)
+            .map(|_| {
+                let f = prompt(&h, &failing).unwrap().fallback;
+                age_failure(&h);
+                f
+            })
+            .collect();
+        assert_eq!(fallbacks, [cause, cause, cause]);
+        assert_eq!(failing.n(), 3);
         assert_eq!(prompt(&h, &failing).unwrap().fallback, "backoff");
-        assert_eq!(failing.n(), 2);
+        assert_eq!(failing.n(), 3);
         let r = rows(&h);
         let got: Vec<_> = r
             .iter()
@@ -1350,10 +1363,11 @@ fn two_failures_in_a_row_skip_the_model_for_ten_minutes() {
             [
                 (json!("local"), json!(cause)),
                 (json!("local"), json!(cause)),
+                (json!("local"), json!(cause)),
                 (json!("local"), json!("backoff"))
             ]
         );
-        assert!(r[2]["rewrite_ms"] == 0 && r[2].get("error").is_none());
+        assert!(r[3]["rewrite_ms"] == 0 && r[3].get("error").is_none());
         shift_window(&h, 601.0);
         let ok = PFake::out("R6 weakening");
         assert!(prompt(&h, &ok).is_some());
@@ -1369,36 +1383,47 @@ fn one_failure_after_the_window_skips_again_and_agy_shares_the_backoff() {
     // holds one word the store has (r6): 3200 fillers give it idf ln(3201) = 8.07 >= 8.0.
     let h = py_home_with(3200);
     let failing = PFake::exit(1);
-    prompt(&h, &failing);
-    prompt(&h, &failing);
+    for _ in 0..3 {
+        prompt(&h, &failing);
+        age_failure(&h);
+    }
     shift_window(&h, 601.0);
     assert_eq!(prompt(&h, &failing).unwrap().fallback, "error");
-    assert_eq!(failing.n(), 3);
+    assert_eq!(failing.n(), 4);
     assert_eq!(
         prompt_text(&h, &failing, true, "R6 agy ask again")
             .unwrap()
             .fallback,
         "backoff"
     );
-    assert_eq!(failing.n(), 3);
+    assert_eq!(failing.n(), 4);
     let fb: Vec<_> = rows(&h).iter().map(|r| r["fallback"].clone()).collect();
-    assert_eq!(fb, ["error", "error", "error", "backoff"].map(|x| json!(x)));
+    assert_eq!(
+        fb,
+        ["error", "error", "error", "error", "backoff"].map(|x| json!(x))
+    );
 }
 
 #[test]
 fn none_answer_is_not_a_failure() {
     // test_none_answer_is_not_a_failure
+    // Without the reset, the 4th failure would be the 3rd in a row and its prompt would skip
+    // the model.
     let h = py_home();
     let (failing, none) = (PFake::exit(1), PFake::out("NONE"));
     prompt(&h, &failing);
+    age_failure(&h);
     assert_eq!(prompt(&h, &none), None);
-    prompt(&h, &failing);
+    for _ in 0..2 {
+        prompt(&h, &failing);
+        age_failure(&h);
+    }
     assert_eq!(prompt(&h, &failing).unwrap().fallback, "error");
-    assert_eq!(failing.n(), 3);
+    assert_eq!(failing.n(), 4);
     let r = rows(&h);
     assert_eq!(
         r.iter().map(|x| x["path"].clone()).collect::<Vec<_>>(),
-        ["local", "none", "local", "local"].map(|x| json!(x))
+        ["local", "none", "local", "local", "local"].map(|x| json!(x))
     );
     assert_eq!(r[1]["query"], "NONE");
 }
@@ -1422,7 +1447,10 @@ fn the_backoff_notice_shows_once_per_window_per_session_from_the_prompt_that_ope
     // test_the_backoff_notice_shows_once_per_window_per_session_from_the_prompt_that_opens_it
     let h = py_home();
     let failing = PFake::exit(1);
-    assert_eq!(notice(&h, "s-one", &failing, R6_TEXT).0, "");
+    for _ in 0..2 {
+        assert_eq!(notice(&h, "s-one", &failing, R6_TEXT).0, "");
+        age_failure(&h);
+    }
     let (got, b, a) = notice(&h, "s-one", &failing, R6_TEXT);
     one_of_until(
         &got,
@@ -1435,7 +1463,7 @@ fn the_backoff_notice_shows_once_per_window_per_session_from_the_prompt_that_ope
     let (two, b2, a2) = notice(&h, "s-two", &failing, "does R6 pruning still apply");
     one_of_until(&two, make, b2.min(b), a2.max(a));
     assert_eq!(notice(&h, "s-two", &failing, R6_TEXT).0, "");
-    assert_eq!(failing.n(), 2);
+    assert_eq!(failing.n(), 3);
     let tail: Vec<_> = rows(&h)
         .iter()
         .rev()
@@ -1450,12 +1478,15 @@ fn a_timeout_backoff_notice_gives_no_fix_and_a_new_window_shows_it_again() {
     // test_a_timeout_backoff_notice_gives_no_fix_and_a_new_window_shows_it_again
     let h = py_home();
     let slow = PFake::timeout();
-    notice(&h, "s-one", &slow, R6_TEXT);
+    for _ in 0..2 {
+        notice(&h, "s-one", &slow, R6_TEXT);
+        age_failure(&h);
+    }
     let (got, b, a) = notice(&h, "s-one", &slow, R6_TEXT);
     one_of_until(&got, timeout_notice, b, a);
     shift_window(&h, 601.0);
     let (third, b3, a3) = notice(&h, "s-one", &slow, R6_TEXT);
-    assert!(third.contains("timed out twice in a row"));
+    assert!(third.contains("timed out three times in a row"));
     let (s2, b4, a4) = notice(&h, "s-two", &slow, R6_TEXT);
     assert!(
         s2.contains(&hm(b3 + 600.0)) || s2.contains(&hm(a3 + 600.0)),
@@ -1466,23 +1497,25 @@ fn a_timeout_backoff_notice_gives_no_fix_and_a_new_window_shows_it_again() {
 #[test]
 fn agy_sees_the_backoff_notice_once_per_window() {
     // agy tracks per-conversationId backoff notice once per window,
-    // so three turns in one conversationId see [false, true, false], and a second conversationId
-    // sees the notice once too. (3200 fillers, as above.)
+    // so four turns in one conversationId see [false, false, true, false], and a second
+    // conversationId sees the notice once too. (3200 fillers, as above.)
     let h = py_home_with(3200);
     let failing = PFake::exit(1);
-    let notices: Vec<bool> = (0..3)
+    let notices: Vec<bool> = (0..4)
         .map(|n| {
             let p = pl(json!({
                 "lastUserInput": format!("R6 agy turn {n}"),
                 "conversationId": "c1",
                 "cwd": "/nonexistent-sm-r2"
             }));
-            run_hook(&h, &failing, &p, true)
+            let shown = run_hook(&h, &failing, &p, true)
                 .unwrap()
-                .is_some_and(|r| !r.notice.is_empty())
+                .is_some_and(|r| !r.notice.is_empty());
+            age_failure(&h);
+            shown
         })
         .collect();
-    assert_eq!(notices, [false, true, false]);
+    assert_eq!(notices, [false, false, true, false]);
     let other = pl(json!({
         "lastUserInput": "R6 agy other",
         "conversationId": "c2",
@@ -1519,7 +1552,7 @@ fn a_window_with_no_error_prints_no_parenthetical() {
     let (n, ..) = notice(&h, "s-old", &PFake::exit(1), R6_TEXT);
     assert!(
         n.starts_with(
-            "sm recall: the query model failed twice in a row, so local keywords stand in until "
+            "sm recall: the query model failed three times in a row, so local keywords stand in until "
         ),
         "{n}"
     );
@@ -1537,11 +1570,14 @@ fn a_streak_with_any_other_error_gets_the_other_errors_text() {
         (PFake::timeout(), PFake::exit(1), "claude exited 1: boom"),
     ] {
         let h = py_home();
-        notice(&h, "s-mix", &first, R6_TEXT);
+        for _ in 0..2 {
+            notice(&h, "s-mix", &first, R6_TEXT);
+            age_failure(&h);
+        }
         let (n, ..) = notice(&h, "s-mix", &second, R6_TEXT);
         assert!(
             n.starts_with(&format!(
-                "sm recall: the query model failed twice in a row ({last_error}), so local keywords"
+                "sm recall: the query model failed three times in a row ({last_error}), so local keywords"
             )),
             "{n}"
         );
@@ -1554,12 +1590,12 @@ fn a_window_after_a_state_with_no_cause_gets_the_other_errors_text() {
     let h = py_home();
     write_state(
         &backoff_file(&h),
-        "{\"failures\": 1, \"until\": 0, \"error\": \"claude exited 1\"}",
+        "{\"failures\": 2, \"until\": 0, \"error\": \"claude exited 1\"}",
     );
     let (n, ..) = notice(&h, "s-old", &PFake::timeout(), R6_TEXT);
     assert!(
         n.starts_with(
-            "sm recall: the query model failed twice in a row (rewrite timed out after 8.0 s)"
+            "sm recall: the query model failed three times in a row (rewrite timed out after 8.0 s)"
         ),
         "{n}"
     );
@@ -2228,18 +2264,13 @@ fn hook_rewrite_timeout_never_passes_the_hook_budget() {
 #[test]
 fn a_nan_timeout_in_the_config_reaches_the_runner_and_raises_with_no_log_row_or_backoff() {
     // Python `min(cfg, deadline - time.monotonic())` keeps a NaN `cfg` (nan < x is False), and
-    // `subprocess.run(timeout=nan)` then raises
-    // ValueError: cannot convert float NaN to integer (probed with Python 3.14.6: `min(nan, 11.0)`
-    // is nan, `int(float("nan"))` gives that text). The hook catches no ValueError, so it logs
-    // no row and writes no backoff. The real runner plays `true` as the model binary.
+    // the runner then refuses the timeout with a ValueError. The hook catches no ValueError, so it
+    // logs no row and writes no backoff. The real runner plays `true` as the model binary.
     let h = py_home();
     set_config(&h, "[prompt_hook]\ntimeout = nan\nclaude_bin = \"true\"\n");
     let payload = pl(json!({"prompt": "does R6 revert still", "cwd": "/nonexistent-sm-r2"}));
     let err = run_prompt_hook_json(&payload, false, Some(&h.path), &subprocess_run).unwrap_err();
-    assert_eq!(
-        err.python_text(),
-        "ValueError: cannot convert float NaN to integer"
-    );
+    assert_eq!(err.python_text(), "ValueError: timeout is not a number");
     assert!(!std::path::Path::new(&h.file("hook.log")).exists());
     assert!(!std::path::Path::new(&backoff_file(&h)).exists());
 }
@@ -2287,7 +2318,7 @@ fn a_store_error_that_is_no_lock_in_the_local_path_writes_local_error() {
         h.file("memory.db")
     );
     // hook.log keeps the first 200 chars of the error, as run_prompt_hook does
-    let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_ws(&full);
     assert_eq!(
         local_row(&h)["local_error"],
         char_slice(&collapsed, None, Some(200))
@@ -2298,8 +2329,7 @@ fn a_store_error_that_is_no_lock_in_the_local_path_writes_local_error() {
 fn an_exception_in_the_local_path_writes_local_error_and_injects_nothing() {
     // test_an_exception_in_the_local_path_writes_local_error_and_injects_nothing. Python patches
     // local_query to raise ValueError("boom"); Rust has no seam, so a real error stands in:
-    // `projects = 5` makes local_candidates iterate an int. The expected text comes from running
-    // Python's local_candidates(prompt, 5) (TypeError: 'int' object is not iterable).
+    // `projects = 5` makes local_candidates iterate an int, which sm names in plain words.
     let h = py_home();
     set_config(&h, "[prompt_hook]\nmodel = \"none\"\nprojects = 5\n");
     assert_eq!(
@@ -2312,7 +2342,7 @@ fn an_exception_in_the_local_path_writes_local_error_and_injects_nothing() {
     );
     assert_eq!(
         local_row(&h),
-        json!({"path": "local", "fallback": "off", "local_error": "TypeError: 'int' object is not iterable", "dropped": [], "query": "", "ids": []})
+        json!({"path": "local", "fallback": "off", "local_error": "TypeError: prompt_hook.projects holds 5, which is not a table of project codes", "dropped": [], "query": "", "ids": []})
     );
 }
 
@@ -2471,10 +2501,11 @@ fn a_020_backoff_file_inside_its_window_gives_the_error_text_with_no_parenthetic
 }
 
 #[test]
-fn a_020_file_after_one_failure_then_a_timeout_opens_an_error_window() {
-    // test_a_020_file_after_one_failure_then_a_timeout_opens_an_error_window
+fn a_020_file_after_two_failures_then_a_timeout_opens_an_error_window() {
+    // test_a_020_file_after_one_failure_then_a_timeout_opens_an_error_window, at the threshold
+    // of three: the 0.2.0 file has no last_failure_at, so the timeout counts as the third.
     let h = state_home();
-    write_state(&backoff_file(&h), "{\"failures\": 1, \"until\": 0}");
+    write_state(&backoff_file(&h), "{\"failures\": 2, \"until\": 0}");
     let (got, b, a) = ask_n(&h, "s1", &PFake::timeout(), 0);
     one_of_until(
         &got,
@@ -2597,10 +2628,15 @@ fn junk_backoff_values_read_as_defaults() {
             "{junk}"
         );
         let runner = PFake::exit(1);
+        let before = clock::now_epoch();
         assert_eq!(state_ask(&h, "s1", &runner), "");
+        let after = clock::now_epoch();
         assert_eq!(runner.n(), 1);
+        let written = file_json(&backoff_file(&h));
+        let at = written["last_failure_at"].as_f64().unwrap();
+        assert!(before <= at && at <= after, "{junk}: {at}");
         assert_eq!(
-            file_json(&backoff_file(&h)),
+            written,
             json!({
                 "failures": 1,
                 "until": 0.0,
@@ -2610,6 +2646,7 @@ fn junk_backoff_values_read_as_defaults() {
                 "rewrite_cmd": "",
                 "rewrite_model": "haiku",
                 "rewrite_timeout": 8.0,
+                "last_failure_at": at,
             }),
             "{junk}"
         );
@@ -2660,16 +2697,21 @@ fn backoff_round_trip_keeps_the_030_keys() {
     // test_backoff_round_trip_keeps_the_030_keys
     let h = state_home();
     let runner = PFake::timeout();
-    ask_n(&h, "s1", &runner, 0);
-    let (got, b, a) = ask_n(&h, "s1", &runner, 1);
+    for n in 0..2 {
+        ask_n(&h, "s1", &runner, n);
+        age_failure(&h);
+    }
+    let (got, b, a) = ask_n(&h, "s1", &runner, 2);
     one_of_until(&got, timeout_notice, b, a);
     let written = file_json(&backoff_file(&h));
     let until = written["until"].as_f64().unwrap();
     assert!(b + 600.0 <= until && until <= a + 600.0, "{until}");
+    let at = written["last_failure_at"].as_f64().unwrap();
+    assert!(b <= at && at <= a, "{at}");
     assert_eq!(
         written,
         json!({
-            "failures": 2,
+            "failures": 3,
             "until": until,
             "error": "rewrite timed out after 8.0 s",
             "cause": "timeout",
@@ -2677,6 +2719,7 @@ fn backoff_round_trip_keeps_the_030_keys() {
             "rewrite_cmd": "",
             "rewrite_model": "haiku",
             "rewrite_timeout": 8.0,
+            "last_failure_at": at,
         })
     );
     let p = PathBuf::from(backoff_file(&h));
@@ -2840,6 +2883,7 @@ impl Notice {
 }
 
 /// The spec model of the docstring: window open or closed, one streak, who was told.
+#[derive(Clone)]
 struct Spec {
     failures: i64,
     open: bool,
@@ -2901,7 +2945,7 @@ impl Spec {
         } else {
             "error"
         };
-        if self.failures >= 2 {
+        if i128::from(self.failures) >= BACKOFF_AFTER_FAILURES {
             self.open = true;
             self.until = (before, after);
             self.notified.clear();
@@ -2979,6 +3023,11 @@ impl Harness {
         let before = clock::now_epoch();
         let found = run_hook(&self.home, &fake, &pl(payload), agy).unwrap();
         let after = clock::now_epoch();
+        // Prompts come at least FAILURE_DEDUPE_S apart, so each failure counts (a burst has its
+        // own tests). Only a failure the model gave writes the time.
+        if outcome != "ok" && fake.n() > 0 {
+            age_failure(&self.home);
+        }
         let log = std::fs::read_to_string(self.home.file("hook.log")).unwrap();
         let new: Vec<Json> = log[self.log_at..]
             .lines()
@@ -3008,44 +3057,117 @@ impl Harness {
         self.reset();
         let mut spec = Spec::new();
         for (n, ev) in events.iter().enumerate() {
-            let Ev::Prompt(sid, outcome) = *ev else {
-                if spec.open {
-                    shift_window(&self.home, 1e9);
-                    spec.open = false;
-                }
-                continue;
-            };
-            let (got_called, got_notice, got_path, got_fb, before, after) =
-                self.prompt(sid, outcome, n);
-            let (called, notice, fallback) = spec.step(sid, outcome, before, after);
-            let path = if outcome == "ok" && called {
-                "haiku"
-            } else {
-                "local"
-            };
-            let seen = format!("sequence {events:?}");
-            assert_eq!(
-                (got_called, got_path.as_str(), got_fb.as_str()),
-                (called, path, fallback),
-                "{seen}"
-            );
-            match notice {
-                None => assert_eq!(got_notice, "", "{seen}"),
-                Some(n) => n.check(&got_notice),
-            }
+            self.step(&mut spec, n, *ev, events);
         }
     }
+
+    /// Event `n` of `events`, checked against `spec`.
+    fn step(&mut self, spec: &mut Spec, n: usize, ev: Ev, events: &[Ev]) {
+        let Ev::Prompt(sid, outcome) = ev else {
+            if spec.open {
+                shift_window(&self.home, 1e9);
+                spec.open = false;
+            }
+            return;
+        };
+        let (got_called, got_notice, got_path, got_fb, before, after) =
+            self.prompt(sid, outcome, n);
+        let (called, notice, fallback) = spec.step(sid, outcome, before, after);
+        let path = if outcome == "ok" && called {
+            "haiku"
+        } else {
+            "local"
+        };
+        let seen = format!("sequence {events:?}");
+        assert_eq!(
+            (got_called, got_path.as_str(), got_fb.as_str()),
+            (called, path, fallback),
+            "{seen}"
+        );
+        match notice {
+            None => assert_eq!(got_notice, "", "{seen}"),
+            Some(n) => n.check(&got_notice),
+        }
+    }
+
+    /// The files `reset` clears, the log offset and the spec, so a sequence can go on from a
+    /// prefix another sequence already ran.
+    fn snapshot(&self, spec: &Spec) -> Snap {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push((path.clone(), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(std::path::Path::new(&self.home.file("hook")), &mut files);
+        let log = self.home.file("hook.log");
+        if let Ok(bytes) = std::fs::read(&log) {
+            files.push((log.into(), bytes));
+        }
+        Snap {
+            files,
+            log_at: self.log_at,
+            spec: spec.clone(),
+        }
+    }
+
+    fn restore(&mut self, snap: &Snap) -> Spec {
+        self.reset();
+        for (path, bytes) in &snap.files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        self.log_at = snap.log_at;
+        snap.spec.clone()
+    }
+}
+
+struct Snap {
+    files: Vec<(std::path::PathBuf, Vec<u8>)>,
+    log_at: usize,
+    spec: Spec,
 }
 
 #[test]
 fn every_sequence_up_to_three_events_matches_the_spec() {
-    // test_every_sequence_up_to_three_events_matches_the_spec: all 13^3 = 2197 sequences
+    // test_every_sequence_up_to_three_events_matches_the_spec: all 13^3 = 2197 sequences, each
+    // also after two failures, so the window opens on a sequence's first failure as it did at
+    // the old threshold of two.
+    // Each prefix runs once: a sequence goes on from the saved state of its prefix.
     let mut h = Harness::new("");
     let ev = all_events();
-    for a in &ev {
-        for b in &ev {
-            for c in &ev {
-                h.run(&[*a, *b, *c]);
+    let primed = [Ev::Prompt("s1", "error"), Ev::Prompt("s2", "timeout")];
+    for start in [&[][..], &primed[..]] {
+        h.reset();
+        let mut spec = Spec::new();
+        for (n, e) in start.iter().enumerate() {
+            h.step(&mut spec, n, *e, start);
+        }
+        let k = start.len();
+        let s0 = h.snapshot(&spec);
+        for a in &ev {
+            let mut seq = start.to_vec();
+            seq.push(*a);
+            let mut spec = h.restore(&s0);
+            h.step(&mut spec, k, *a, &seq);
+            let s1 = h.snapshot(&spec);
+            for b in &ev {
+                seq.truncate(k + 1);
+                seq.push(*b);
+                let mut spec = h.restore(&s1);
+                h.step(&mut spec, k + 1, *b, &seq);
+                let s2 = h.snapshot(&spec);
+                for c in &ev {
+                    seq.truncate(k + 2);
+                    seq.push(*c);
+                    let mut spec = h.restore(&s2);
+                    h.step(&mut spec, k + 2, *c, &seq);
+                }
             }
         }
     }
@@ -3079,6 +3201,7 @@ fn window_from_blank_errors_prints_no_parenthetical() {
     Harness::new("").run(&[
         Ev::Prompt("s1", "blank"),
         Ev::Prompt("s1", "blank"),
+        Ev::Prompt("s1", "blank"),
         Ev::Prompt("s2", "ok"),
     ]);
 }
@@ -3091,12 +3214,14 @@ fn a_failure_after_a_window_opens_a_new_one_that_tells_every_session_again() {
     h.run(&[
         Prompt("s1", "error"),
         Prompt("s1", "error"),
+        Prompt("s1", "error"),
         Pass,
         Prompt("s1", "error"),
         Prompt("s1", "ok"),
     ]);
     h.run(&[
         Prompt("s1", "timeout"),
+        Prompt("s2", "timeout"),
         Prompt("agy", "timeout"),
         Pass,
         Prompt("agy", "timeout"),
@@ -3104,6 +3229,7 @@ fn a_failure_after_a_window_opens_a_new_one_that_tells_every_session_again() {
         Prompt("agy", "ok"),
     ]);
     h.run(&[
+        Prompt("s1", "error"),
         Prompt("s1", "error"),
         Prompt("s2", "timeout"),
         Pass,

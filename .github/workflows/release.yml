@@ -162,7 +162,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          awk -v v="${tag#v}" '$0 == "## " v {f = 1; next} /^## / {f = 0} f' CHANGELOG.md > release-notes.md
+          awk -v v="${tag#v}" '$0 == "## " v {f = 1; next} /^## / {f = 0} f' docs/CHANGELOG.md > release-notes.md
           if [[ -s release-notes.md ]]; then notes=(--notes-file release-notes.md); else notes=(--generate-notes); fi
           gh release create "$tag" \
             dist/sm-darwin-arm64.tar.gz \

@@ -6,7 +6,7 @@ use crate::core::item::{Item, parse_as_of_epoch};
 use crate::core::refs::{RefsArg, source_session_key, split_refs};
 use crate::error::SmError;
 use crate::service::query::item_tokens;
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::items::get_item;
 use crate::store::related::{items_by_id, items_sharing_refs, session_items, supersede_chain};
 
@@ -32,7 +32,7 @@ pub fn run_related(
     if limit <= 0 {
         return Err(SmError::value("--limit must be at least 1"));
     }
-    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(home)?.to_string_lossy(), None)?;
     let target = get_item(&conn, item_id.trim())?.ok_or_else(|| SmError::not_found(item_id))?;
     let mut found: IndexMap<String, Related> = IndexMap::new();
     fn entry(found: &mut IndexMap<String, Related>, it: Item) -> &mut Related {

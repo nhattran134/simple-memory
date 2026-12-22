@@ -1,6 +1,7 @@
 //! The store connection: WAL, foreign keys, a 5 s busy timeout (the time left when a deadline is
 //! closer), `sm_fold` registered as a deterministic function (the FTS triggers call it), the
-//! migrations, and the bounded wait for another writer's lock.
+//! migrations, and the bounded wait for another writer's lock. A read-only connection for reads
+//! skips the WAL switch and the migrations.
 
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
             "/migrations/0003_dedupe_per_file.sql"
         )),
     ),
+    (
+        4,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/0004_items_raw_external_content.sql"
+        )),
+    ),
 ];
+
+/// The schema version the shipped migrations reach.
+pub const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
 /// `sqlite3.complete_statement(sql)`.
 fn complete_statement(sql: &str) -> bool {
@@ -293,6 +304,59 @@ impl std::fmt::Display for Raised {
 
 impl std::error::Error for Raised {}
 
+/// Sets the busy timeout to `busy_ms(deadline)`: a connection kept across a wait bounds its next
+/// lock wait by the time left then.
+pub fn bound_busy_wait(conn: &Connection, deadline: Option<Instant>) -> Result<(), SmError> {
+    conn.busy_timeout(Duration::from_millis(busy_ms(deadline) as u64))?;
+    Ok(())
+}
+
+/// A file SQLite cannot open, write or read as a database: say which file.
+fn name_unopenable(target: &str, mut e: SmError) -> SmError {
+    let unopenable = e.class == "DatabaseError"
+        || [
+            "unable to open database file",
+            "attempt to write a readonly database",
+        ]
+        .contains(&e.msg.as_str());
+    if e.is(crate::error::Base::Sqlite) && unopenable {
+        e.msg = format!("cannot open {target}: {}", e.msg);
+    }
+    e
+}
+
+/// A read-only connection for a command that only reads: no WAL switch, no migration, no write
+/// lock, the SQL functions registered and the busy timeout bounded by `deadline`. A store file that
+/// is missing, or whose schema is older than this build's, goes through `connect` instead, which
+/// makes or migrates it.
+pub fn connect_readonly(db_path: &str, deadline: Option<Instant>) -> Result<Connection, SmError> {
+    let target = db_path;
+    let os = fs_path(target);
+    if target == ":memory:" || target.starts_with("file:") || !os.is_file() {
+        return connect(db_path, deadline);
+    }
+    let opened = (|| {
+        let conn = Connection::open_with_flags(
+            &os,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| SmError::sqlite_open(&e, &os))?;
+        bound_busy_wait(&conn, deadline)?;
+        register_fold(&conn)?;
+        register_word(&conn)?;
+        register_epoch(&conn)?;
+        // the first read waits for a lock in wall-clock tries, as `connect` does for WAL:
+        // SQLite's busy handler alone oversleeps past a hook's budget on a busy host
+        execute_waiting_for_lock(&conn, "PRAGMA user_version", deadline)?;
+        let current = user_version(&conn)? >= CURRENT_SCHEMA_VERSION;
+        Ok(current.then_some(conn))
+    })();
+    match opened.map_err(|e| name_unopenable(target, e))? {
+        Some(conn) => Ok(conn),
+        None => connect(db_path, deadline),
+    }
+}
+
 /// `connect(db_path, deadline=...)`: the store in WAL mode with every migration applied.
 pub fn connect(db_path: &str, deadline: Option<Instant>) -> Result<Connection, SmError> {
     // `str(db_path)`: a str goes to sqlite as given (no expanduser), only the parent folder is made.
@@ -322,19 +386,7 @@ pub fn connect(db_path: &str, deadline: Option<Instant>) -> Result<Connection, S
         apply_migrations(&conn, deadline)?;
         Ok(conn)
     })();
-    // A file SQLite cannot open, write or read as a database: say which file.
-    opened.map_err(|mut e: SmError| {
-        let unopenable = e.class == "DatabaseError"
-            || [
-                "unable to open database file",
-                "attempt to write a readonly database",
-            ]
-            .contains(&e.msg.as_str());
-        if e.is(crate::error::Base::Sqlite) && unopenable {
-            e.msg = format!("cannot open {target}: {}", e.msg);
-        }
-        e
-    })
+    opened.map_err(|e| name_unopenable(target, e))
 }
 
 /// The wall time SQLite's own busy handler takes to give up after `ms` on a held write lock,
@@ -413,11 +465,201 @@ mod tests {
         assert_eq!(pragma(&conn, "journal_mode").to_lowercase(), "wal");
         assert_eq!(pragma(&conn, "busy_timeout"), "5000");
         assert_eq!(pragma(&conn, "foreign_keys"), "1");
-        assert_eq!(pragma(&conn, "user_version"), "3");
+        assert_eq!(pragma(&conn, "user_version"), "4");
         drop(conn);
-        // A second connect finds user_version 3 and runs no migration.
+        // A second connect finds user_version 4 and runs no migration.
         let conn = connect(db.to_str().unwrap(), None).unwrap();
-        assert_eq!(apply_migrations(&conn, None).unwrap(), 3);
+        assert_eq!(apply_migrations(&conn, None).unwrap(), 4);
+    }
+
+    /// A store at version `upto`: the first `upto` migrations, as an older build left it.
+    fn store_at_version(db: &std::path::Path, upto: usize) {
+        let conn = Connection::open(db).unwrap();
+        register_fold(&conn).unwrap();
+        for &(version, sql) in &MIGRATIONS[..upto] {
+            for stmt in split_sql_statements(sql) {
+                execute(&conn, &stmt).unwrap();
+            }
+            execute(&conn, &format!("PRAGMA user_version = {version}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn connect_readonly_reads_with_the_functions_and_never_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("memory.db");
+        let db_s = db.to_str().unwrap();
+        let writer = connect(db_s, None).unwrap();
+        writer
+            .execute(
+                "INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash) \
+                 VALUES ('m_1', 'r', 'fact', 'Café rule', 'b', 'decided', '2026-01-01T00:00:00+00:00', 'h')",
+                [],
+            )
+            .unwrap();
+        let ro = connect_readonly(db_s, None).unwrap();
+        assert!(ro.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_eq!(pragma(&ro, "busy_timeout"), "5000");
+        assert_eq!(pragma(&ro, "journal_mode").to_lowercase(), "wal");
+        let row: (String, f64, i64) = ro
+            .query_row(
+                "SELECT sm_fold(title), sm_epoch(as_of), sm_word('rule', title) FROM items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("cafe rule".into(), 1_767_225_600.0, 1));
+        let err = ro.execute("DELETE FROM items", []).unwrap_err();
+        assert!(err.to_string().contains("readonly"), "{err}");
+        // A read inside a near deadline waits no longer than the time left.
+        let near = Instant::now() + Duration::from_millis(800);
+        let ro = connect_readonly(db_s, Some(near)).unwrap();
+        assert!(pragma(&ro, "busy_timeout").parse::<i64>().unwrap() <= 800);
+        bound_busy_wait(&ro, Some(Instant::now())).unwrap();
+        assert_eq!(pragma(&ro, "busy_timeout"), "0");
+    }
+
+    #[test]
+    fn connect_readonly_makes_a_missing_store_and_migrates_an_old_one() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("new/memory.db");
+        let conn = connect_readonly(missing.to_str().unwrap(), None).unwrap();
+        assert!(!conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_eq!(
+            pragma(&conn, "user_version"),
+            CURRENT_SCHEMA_VERSION.to_string()
+        );
+        assert!(missing.is_file());
+
+        let old = d.path().join("old.db");
+        store_at_version(&old, 2);
+        let conn = connect_readonly(old.to_str().unwrap(), None).unwrap();
+        assert!(!conn.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_eq!(
+            pragma(&conn, "user_version"),
+            CURRENT_SCHEMA_VERSION.to_string()
+        );
+        assert_eq!(pragma(&conn, "journal_mode").to_lowercase(), "wal");
+    }
+
+    /// The ids `items_raw MATCH q` finds, joined to items as search.rs joins them.
+    fn raw_ids(conn: &Connection, q: &str) -> Vec<String> {
+        let mut st = conn
+            .prepare(
+                "SELECT i.id FROM items_raw JOIN items i ON i.rowid = items_raw.rowid \
+                 WHERE items_raw MATCH ?1 ORDER BY i.id",
+            )
+            .unwrap();
+        st.query_map([q], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    // Migration 4 makes items_raw an index over items (external content): a version 3 store with
+    // accented rows keeps its accent-exact search, drops the copy of every title and body, and its
+    // index stays in step with items through insert, update, delete and `sm doctor --rebuild-fts`.
+    #[test]
+    fn migration_4_keeps_accented_search_with_items_raw_over_items() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("memory.db");
+        store_at_version(&db, 3);
+        let raw_tables = |conn: &Connection| -> Vec<String> {
+            let mut st = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE name LIKE 'items_raw%' ORDER BY name",
+                )
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        {
+            let old = Connection::open(&db).unwrap();
+            register_fold(&old).unwrap();
+            old.execute_batch(
+                "INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash) VALUES
+                 ('m_1', 'r', 'fact', 'Café rule', 'crème brûlée', 'decided', 'x', 'h1'),
+                 ('m_2', 'r', 'fact', 'Cafe plain', 'creme brulee', 'decided', 'x', 'h2')",
+            )
+            .unwrap();
+            assert!(raw_tables(&old).contains(&"items_raw_content".to_string()));
+        }
+        let conn = connect(db.to_str().unwrap(), None).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), "4");
+        assert_eq!(
+            raw_tables(&conn),
+            [
+                "items_raw",
+                "items_raw_config",
+                "items_raw_data",
+                "items_raw_docsize",
+                "items_raw_idx"
+            ]
+        );
+        // remove_diacritics 0: an accented word finds only its accented form.
+        assert_eq!(raw_ids(&conn, "café"), ["m_1"]);
+        assert_eq!(raw_ids(&conn, "cafe"), ["m_2"]);
+        assert_eq!(raw_ids(&conn, "brûlée"), ["m_1"]);
+        // rank 1: an external-content index is compared with the rows of items.
+        let in_step = |conn: &Connection| {
+            conn.execute(
+                "INSERT INTO items_raw(items_raw, rank) VALUES('integrity-check', 1)",
+                [],
+            )
+            .unwrap();
+        };
+        in_step(&conn);
+
+        conn.execute(
+            "INSERT INTO items (id, repo, kind, title, body, tag, as_of, content_hash) \
+             VALUES ('m_3', 'r', 'fact', 'Đorđe notes', 'b', 'decided', 'x', 'h3')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(raw_ids(&conn, "đorđe"), ["m_3"]);
+        in_step(&conn);
+
+        conn.execute("UPDATE items SET title = 'Crêpe rule' WHERE id = 'm_1'", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "café"), Vec::<String>::new());
+        assert_eq!(raw_ids(&conn, "crêpe"), ["m_1"]);
+        in_step(&conn);
+
+        conn.execute("DELETE FROM items WHERE id = 'm_3'", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "đorđe"), Vec::<String>::new());
+        in_step(&conn);
+
+        // An index out of step with items fails the check; --rebuild-fts fills it again from items.
+        conn.execute("INSERT INTO items_raw(items_raw) VALUES('delete-all')", [])
+            .unwrap();
+        assert_eq!(raw_ids(&conn, "crêpe"), Vec::<String>::new());
+        let err = crate::store::items::check_and_rebuild(&conn, false).unwrap_err();
+        assert_eq!(err.msg, "database disk image is malformed");
+        let r = crate::store::items::check_and_rebuild(&conn, true).unwrap();
+        assert_eq!((r.integrity.as_str(), r.total), ("ok", 2));
+        assert_eq!(raw_ids(&conn, "crêpe"), ["m_1"]);
+        assert_eq!(raw_ids(&conn, "cafe"), ["m_2"]);
+        assert_eq!(raw_ids(&conn, "brûlée"), ["m_1"]);
+        in_step(&conn);
+    }
+
+    #[test]
+    fn connect_readonly_names_a_file_that_is_no_store() {
+        let d = tempfile::tempdir().unwrap();
+        let junk = d.path().join("junk.db");
+        std::fs::write(&junk, b"not a database, just text that is long enough").unwrap();
+        let p = junk.to_str().unwrap();
+        let ro = connect_readonly(p, None).unwrap_err();
+        let rw = connect(p, None).unwrap_err();
+        assert_eq!(ro.msg, rw.msg);
+        assert!(
+            ro.msg.starts_with(&format!("cannot open {p}: ")),
+            "{}",
+            ro.msg
+        );
     }
 
     // Two processes open a new store at once. The loser read user_version 0
@@ -437,7 +679,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(migrate_under_lock(&loser, None).unwrap(), 3);
+        assert_eq!(migrate_under_lock(&loser, None).unwrap(), 4);
         assert!(loser.is_autocommit());
         assert_eq!(
             loser
@@ -445,7 +687,7 @@ mod tests {
                 .unwrap(),
             "m_1"
         );
-        assert_eq!(user_version(&loser).unwrap(), 3);
+        assert_eq!(user_version(&loser).unwrap(), 4);
     }
 
     #[test]

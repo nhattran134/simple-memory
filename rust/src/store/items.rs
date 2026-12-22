@@ -15,6 +15,7 @@ use crate::core::tags::{
     LEGACY_NA_TAG, RETIRED_TAG_PREFIX, append_tag, has_retired_tag, strip_retired_tags,
     validate_kind, validate_tag,
 };
+use crate::core::text::collapse_ws;
 use crate::core::text::{char_slice, check_utf8, splitlines};
 use crate::error::{Base, SmError};
 use crate::store::connect::{execute, transaction};
@@ -1066,13 +1067,9 @@ pub fn retire_item(conn: &Connection, item_id: &str) -> Result<i64, SmError> {
 /// then each comma becomes `;` (the reason is stored in the comma-separated tags); empty becomes
 /// `"manual"`.
 pub(crate) fn normalize_retire_reason(reason: &str) -> String {
-    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_ws(reason);
     let redacted = redact_text(&collapsed, None, None);
-    let clean = redacted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(',', ";");
+    let clean = collapse_ws(&redacted).replace(',', ";");
     if clean.is_empty() {
         "manual".to_string()
     } else {
@@ -1463,10 +1460,15 @@ pub fn supersede_item(conn: &Connection, old_id: &str, new_id: &str) -> Result<(
     })
 }
 
-/// `fill_refs(conn, dry_run=...)`: refs_empty_before, refs_changed, refs_empty_after.
+/// `fill_refs(conn, dry_run=...)`: refs_empty_before, refs_changed, refs_empty_after, over the
+/// active items: it keeps the refs an item has and adds new ones; superseded or retired rows
+/// stay as they are.
 pub fn fill_refs(conn: &Connection, dry_run: bool) -> Result<IndexMap<&'static str, i64>, SmError> {
     transaction(conn, None, |conn| {
-        let mut stmt = conn.prepare("SELECT id, refs, title, body, evidence, source FROM items")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, refs, title, body, evidence, source FROM items \
+             WHERE status = 'active'",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -1528,16 +1530,13 @@ pub fn check_and_rebuild(conn: &Connection, rebuild_fts: bool) -> Result<CheckRe
     if rebuild_fts {
         transaction(conn, None, |conn| {
             conn.execute("DELETE FROM items_fold", [])?;
-            conn.execute("DELETE FROM items_raw", [])?;
             conn.execute(
                 "INSERT INTO items_fold(rowid, refs, title, tags, body) \
                  SELECT rowid, sm_fold(refs), sm_fold(title), sm_fold(tags), sm_fold(body) FROM items",
                 [],
             )?;
-            conn.execute(
-                "INSERT INTO items_raw(rowid, title, body) SELECT rowid, title, body FROM items",
-                [],
-            )?;
+            // items_raw reads title and body from items (external content): rebuild its index
+            conn.execute("INSERT INTO items_raw(items_raw) VALUES('rebuild')", [])?;
             Ok(())
         })?;
     }
@@ -1550,8 +1549,9 @@ pub fn check_and_rebuild(conn: &Connection, rebuild_fts: bool) -> Result<CheckRe
         "INSERT INTO items_fold(items_fold) VALUES('integrity-check')",
         [],
     )?;
+    // rank 1: compare the external-content index with items, not only its own structure
     conn.execute(
-        "INSERT INTO items_raw(items_raw) VALUES('integrity-check')",
+        "INSERT INTO items_raw(items_raw, rank) VALUES('integrity-check', 1)",
         [],
     )?;
     Ok(CheckResult {
@@ -2473,6 +2473,18 @@ mod tests {
         assert_eq!(fill_refs(&conn, false).unwrap(), want(2, 1, 1));
         assert_eq!(get_item(&conn, "m_1").unwrap().unwrap().refs, "XYZ7 QRS3");
         assert_eq!(fill_refs(&conn, false).unwrap(), want(1, 0, 1));
+
+        // A superseded row with no refs is left alone; an active row keeps its refs and gains new.
+        put_item(&conn, &it("m_3", "r", "names ABC9", "decided"), None).unwrap();
+        put_item(&conn, &it("m_4", "r", "names DEF8", "decided"), None).unwrap();
+        conn.execute("UPDATE items SET refs = '' WHERE id = 'm_3'", [])
+            .unwrap();
+        conn.execute("UPDATE items SET refs = 'KEPT1' WHERE id = 'm_4'", [])
+            .unwrap();
+        supersede_item(&conn, "m_3", "m_4").unwrap();
+        assert_eq!(fill_refs(&conn, false).unwrap(), want(1, 1, 1));
+        assert_eq!(get_item(&conn, "m_3").unwrap().unwrap().refs, "");
+        assert_eq!(get_item(&conn, "m_4").unwrap().unwrap().refs, "KEPT1 DEF8");
     }
 
     #[test]

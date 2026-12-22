@@ -33,6 +33,7 @@ fn hook_prompt(home: &Path, args: &[&str], stdin: &str) -> (i32, String, String)
         .env("HOME", home.parent().unwrap_or(home))
         .env("SIMPLE_MEMORY_HOME", home)
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -201,8 +202,8 @@ fn invalid_min_idf_values_fail_before_claude_and_keep_local_fallback_working() {
         ("nan", "[prompt_hook] min_idf must be a finite number >= 0"),
         ("inf", "[prompt_hook] min_idf must be a finite number >= 0"),
         ("-inf", "[prompt_hook] min_idf must be a finite number >= 0"),
-        ("\"bad\"", "could not convert string to float"),
-        ("[]", "float() argument must be a string or a real number"),
+        ("\"bad\"", "[prompt_hook] min_idf: 'bad' is not a number"),
+        ("[]", "[prompt_hook] min_idf: [] is not a number"),
     ];
 
     for (raw, expected_msg) in bad_values {

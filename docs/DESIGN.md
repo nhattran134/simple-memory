@@ -1,4 +1,4 @@
-# Simple Memory architecture (`DESIGN.md`)
+# Simple Memory architecture (`docs/DESIGN.md`)
 
 `simple-memory` (`sm`) is a single-binary Rust CLI (`rust/`, built with Rust `1.99.1` and bundled SQLite) designed to balance three costs for coding-agent memory: fast capture, predictable lexical ranking, and zero-daemon maintenance.
 
@@ -12,7 +12,7 @@
 
 ## Storage and dual FTS5 indexes
 
-All state lives in `$SIMPLE_MEMORY_HOME/memory.db` (default `~/.simple-memory/memory.db`) in SQLite WAL mode with `foreign_keys = ON`. Schema migrations `rust/migrations/0001_init.sql`, `0002_indexes.sql` and `0003_dedupe_per_file.sql` (versioned via `PRAGMA user_version = 3`) create `items`, dual FTS5 tables, triggers, and secondary indexes on `(status, repo)`, `source`, and partial `superseded_by WHERE superseded_by IS NOT NULL`:
+All state lives in `$SIMPLE_MEMORY_HOME/memory.db` (default `~/.simple-memory/memory.db`) in SQLite WAL mode with `foreign_keys = ON`. Schema migrations `rust/migrations/0001_init.sql`, `0002_indexes.sql`, `0003_dedupe_per_file.sql` and `0004_items_raw_external_content.sql` (versioned via `PRAGMA user_version = 4`) create `items`, dual FTS5 tables, triggers, and secondary indexes on `(status, repo)`, `source`, and partial `superseded_by WHERE superseded_by IS NOT NULL`:
 
 ```sql
 CREATE TABLE items (
@@ -41,7 +41,7 @@ CREATE UNIQUE INDEX items_dedupe ON items(repo, content_hash,
 SQLite `INSERT`/`UPDATE`/`DELETE` triggers keep two FTS5 virtual tables synchronized inside every write transaction:
 
 1. `items_fold` (`tokenize='unicode61'`): indexes output of deterministic SQL function `sm_fold` (replaces `Đ`/`đ` -> `d`, decomposes NFD, strips combining marks) across `refs`, `title`, `tags`, `body`. Ensures `dorde` matches `Đorđe` and `cafe` matches `café`.
-2. `items_raw` (`tokenize='unicode61 remove_diacritics 0'`): preserves diacritics on `title` and `body` so accented queries rank exact-accent hits higher without using a stemmer (`porter` is avoided because it conflates distinct words across non-English text; 4+ ASCII letter words use FTS prefix terms `"word"*` instead).
+2. `items_raw` (`tokenize='unicode61 remove_diacritics 0'`, `content='items'`): an index only, which reads `title` and `body` from `items`; preserves diacritics on both so accented queries rank exact-accent hits higher without using a stemmer (`porter` is avoided because it conflates distinct words across non-English text; 4+ ASCII letter words use FTS prefix terms `"word"*` instead).
 
 ## Ontology and retrieval gate
 
@@ -60,8 +60,10 @@ Retrieval operates over a two-layer ontology: SQLite `items` columns (`kind`, ev
 where `active = u8::from(item.status == "active")` keeps active items ahead of superseded and retired rows when `--include-history` is enabled (with no change on default active-only queries), normalized BM25 uses column weights `refs = 10.0`, `title = 5.0`, `tags = 3.0`, `body = 1.0`, and:
 
 ```text
-score = bm25_scaled * (1 + recency_boost + 0.3 * matched_bias_count + accent_boost) + current_repo_boost - legacy_penalty - unassigned_penalty
+score = bm25_scaled * (1 + recency_boost + 0.3 * matched_bias_count + accent_boost) * legacy_factor * unassigned_factor + current_repo_boost
 ```
+
+- `legacy_factor`: `0.85` (`LEGACY_FACTOR`) for a legacy item that was never reorganized, else `1.0`; `unassigned_factor`: `0.75` (`UNASSIGNED_FACTOR`) for an item in repo `unassigned`, else `1.0`. Both scale the scored term, so each costs the same share of the score at any BM25 scale; `current_repo_boost` (`CURRENT_REPO_BOOST = 0.05`) still adds.
 
 - `recency_boost`: `0.3 * 0.5^(age_days / 30.0)` when `"recency"` is in active bias (`RECENCY_MAX_BOOST = 0.3`, `RECENCY_HALF_LIFE_DAYS = 30.0`).
 - `DEFAULT_BIAS`: `["recency", "fact", "decision", "learning", "executed", "verified", "decided", "client-stated"]`, scaling normalized BM25 by `1.6x` (+ recency) for durable verified/decided facts/decisions/learnings, `1.3x` (+ recency) for durable derived items or executed tasks, and `1.0x` (+ recency) for ephemeral `handoff`/`episode` notes (`bm25_scaled = 1.0` when `max_rel` is `0.0`).
@@ -72,7 +74,7 @@ score = bm25_scaled * (1 + recency_boost + 0.3 * matched_bias_count + accent_boo
 ## Locks, deadlines, and hook budgets
 
 - **Write lock wait** (`rust/src/store/connect.rs`): `PRAGMA busy_timeout` caps at `BUSY_TIMEOUT_MS = 5000`, while `BEGIN IMMEDIATE` and migrations loop in `LOCK_WAIT_SLICE_MS = 100` wall-clock slices up to `WRITE_LOCK_WAIT_S = 15.0` (avoiding SQLite sleep-counter drift under load).
-- **Prompt hook budget** (`rust/src/service/recall.rs`): End-to-end execution is bounded by `HOOK_BUDGET_S = 12.0` (safely inside the `15` second harness timeout configured by `sm hooks print`). If `claude -p` errors, times out, or hits backoff (10 minutes after 2 consecutive failures, automatically invalidated when `claude_bin`, `model`, or `timeout` changes), `sm hook prompt` falls back to local IDF keyword scoring (`LOCAL_TAU = 8.0` in `rust/src/service/query.rs`) using built-in English stopwords plus `[prompt_hook] extra_stopwords`, and enforces `[prompt_hook] local_min_idf` as the local IDF floor once the scope has at least `20` active items: left out of config.toml, the floor is `LOCAL_TAU` capped at `2 · ln(items in scope)` (`LOCAL_TAU_RARE_WORDS`), so two words found in one item each always clear it; a value that is set is used as set (`0.0` disables). On the Haiku path, when `[prompt_hook] min_idf > 0.0` (default `3.0`) and the scope has at least `20` active items, hits without an exact ref match whose matched-term IDF sum (across query terms, deduplicated per item by prefix overlap) falls below `min_idf` are dropped and logged under `floor_dropped` in `hook.log` (`min_idf = 0.0` takes the `run_query` fast path). Both paths include the item's evidence `tag` on each injected line, union matching `[scopes]` matchers additively with the `cwd` repo via `matching_scope_paths` whenever the prompt or rewritten query names a configured `[prompt_hook.projects]` code mapped in `[scopes]`, and attach those matched paths as automatic `scope:<path>` soft biases (`+0.3` via `BIAS_BOOST`) across Haiku (`min_idf > 0.0` and `min_idf = 0.0`) and local (`local_query_at`) runs unless `[query] default_bias = ["relevance"]` is configured.
+- **Prompt hook budget** (`rust/src/service/recall.rs`): End-to-end execution is bounded by `HOOK_BUDGET_S = 12.0` (safely inside the `15` second harness timeout configured by `sm hooks print`). If `claude -p` errors, times out, or hits backoff (10 minutes after 3 consecutive failures, where a failure less than `FAILURE_DEDUPE_S = 5.0` seconds after the last counted one does not count, automatically invalidated when `claude_bin`, `model`, or `timeout` changes), `sm hook prompt` falls back to local IDF keyword scoring (`LOCAL_TAU = 8.0` in `rust/src/service/query.rs`) using built-in English stopwords plus `[prompt_hook] extra_stopwords`, and enforces `[prompt_hook] local_min_idf` as the local IDF floor once the scope has at least `20` active items: left out of config.toml, the floor is `LOCAL_TAU` capped at `2 · ln(items in scope)` (`LOCAL_TAU_RARE_WORDS`), so two words found in one item each always clear it; a value that is set is used as set (`0.0` disables). On the Haiku path, when `[prompt_hook] min_idf > 0.0` (default `3.0`) and the scope has at least `20` active items, hits without an exact ref match whose matched-term IDF sum (across query terms, deduplicated per item by prefix overlap) falls below `min_idf` are dropped and logged under `floor_dropped` in `hook.log` (`min_idf = 0.0` takes the `run_query` fast path). Both paths include the item's evidence `tag` on each injected line, union matching `[scopes]` matchers additively with the `cwd` repo via `matching_scope_paths` whenever the prompt or rewritten query names a configured `[prompt_hook.projects]` code mapped in `[scopes]`, and attach those matched paths as automatic `scope:<path>` soft biases (`+0.3` via `BIAS_BOOST`) across Haiku (`min_idf > 0.0` and `min_idf = 0.0`) and local (`local_query_at`) runs unless `[query] default_bias = ["relevance"]` is configured.
 - **No long transactions across I/O**: Model calls in `rust/src/service/capture.rs` and file scans in `rust/src/service/import_.rs` finish before opening short SQLite transactions.
 
 ## Code layout and layer rules
@@ -82,7 +84,8 @@ rust/
 ├── migrations/
 │   ├── 0001_init.sql            SQLite tables, FTS5 indexes, triggers
 │   ├── 0002_indexes.sql         B-tree indexes on (status, repo), source, partial superseded_by
-│   └── 0003_dedupe_per_file.sql items_dedupe also keys task log and handoff items, amended or not, by source
+│   ├── 0003_dedupe_per_file.sql items_dedupe also keys task log and handoff items, amended or not, by source
+│   └── 0004_items_raw_external_content.sql items_raw indexes items in place instead of keeping its own copy
 ├── src/
 │   ├── core/                    pure domain logic: fold, refs, terms (stands_as_word), rank, tags, item, redact, dedup; json (serde_json with Python's spacing and float repr), text and path helpers
 │   ├── store/                   all SQLite queries: connect, items, search, related, stats, transfer, upkeep
@@ -93,14 +96,14 @@ rust/
 │   └── config.rs                defaults, TOML merge/comment serializer, [scopes], repo resolution
 └── tests/                       unit + CLI integration tests + fixtures/
 npm/
-├── simple-memory/               Node 18+ launcher (bin/sm.js), target resolver (lib/platform.js), update check (lib/update.js, scripts/check-update.js), postinstall fallback
+├── simple-memory/               Node 18+ launcher (bin/sm.js), target resolver (lib/platform.js), install method (lib/install-method.js), update check (lib/update.js, scripts/check-update.js), postinstall fallback
 ├── platforms/<os>-<arch>/       optional-dependency native binary packages (darwin-arm64, darwin-x64, linux-*)
 └── test/                        wrapper, update check, postinstall, and staging tests (npm_wrapper.test.mjs)
 ```
 
 Dependencies flow downward (`cli` -> `service` -> `store`/`sources`/`config` -> `core`; all layers may use `clock`, `error`) with three small helper exceptions (`rust/src/config.rs` -> `service::capture`, `rust/src/config.rs` -> `service::query::LOCAL_TAU`, `rust/src/config.rs` -> `sources::iterate`); `stands_as_word` lives in `rust/src/core/terms.rs` so `rust/src/store/connect.rs` (`sm_word`) and `rust/src/service/recall.rs` both call into `core`. Explicit `#[cfg(test)]` gates keep test helpers out of release binaries.
 
-The npm wrapper (`npm/simple-memory/bin/sm.js`) sets `SM_INSTALL_METHOD=npm` in the child environment so `sm update` detects npm installs, forwards stdout directly (`stdio: "inherit"`), and after a normal child exit (`!signal`) calls `npm/simple-memory/lib/update.js` (`maybeNotifyAndRefresh`). On interactive TTY stderr (skipping non-TTY streams, `CI`, `SM_NO_UPDATE_CHECK=1`, `mcp`, `hook`, `hooks`, `update`, `--format json`, `--version`/`-v`, and `--help`/`-h`), it reads `$SIMPLE_MEMORY_HOME/update-check.json` (fallback `~/.simple-memory/update-check.json`), writes a one-line notice to stderr when a newer `major.minor.patch` version is cached, and spawns detached `unref()`'d `npm/simple-memory/scripts/check-update.js` whenever the cache is missing or at least 24 hours old (3-second timeout, atomic temp-file rename write, silent exit 0 on any network or filesystem error).
+The npm wrapper (`npm/simple-memory/bin/sm.js`) sets `SM_INSTALL_METHOD` in the child environment to `pnpm` when the package's real path is in a pnpm store (`lib/install-method.js`) and to `npm` otherwise, so `sm update` runs `pnpm add -g` or `npm install -g` to match the install, forwards stdout directly (`stdio: "inherit"`), and after a normal child exit (`!signal`) calls `npm/simple-memory/lib/update.js` (`maybeNotifyAndRefresh`). On interactive TTY stderr (skipping non-TTY streams, `CI`, `SM_NO_UPDATE_CHECK=1`, `mcp`, `hook`, `hooks`, `update`, `--format json`, `--version`/`-v`, and `--help`/`-h`), it reads `$SIMPLE_MEMORY_HOME/update-check.json` (fallback `~/.simple-memory/update-check.json`), writes a one-line notice to stderr when a newer `major.minor.patch` version is cached, and spawns detached `unref()`'d `npm/simple-memory/scripts/check-update.js` whenever the cache is missing or at least 24 hours old (3-second timeout, atomic temp-file rename write, silent exit 0 on any network or filesystem error).
 
 ## Verification suite
 

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cli::CliOut;
+use crate::service::recall::Harness;
 
 fn ok(argv: &[&str]) -> ArgMatches {
     let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
@@ -30,7 +31,7 @@ fn clap_command_tree_passes_debug_assert() {
 fn root_version_help_and_errors() {
     for flag in ["-v", "--version"] {
         let (code, out, err) = fail(&[flag]);
-        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.9.0\n", ""));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "sm 0.10.0\n", ""));
     }
     for flag in ["-h", "--help"] {
         let (code, out, err) = fail(&[flag]);
@@ -516,6 +517,28 @@ fn export_backup_hook_doctor_upkeep_stats_setup_mcp_update() {
     let m = top.subcommand_matches("hook").unwrap();
     assert_eq!(str_arg(m, "event"), "prompt");
     assert!(bool_arg(m, "agy"));
+    assert_eq!(crate::cli::hook::harness_of(m), Harness::Agy);
+    for (args, want) in [
+        (&["hook", "prompt"][..], Harness::Claude),
+        (
+            &["hook", "prompt", "--harness", "claude"][..],
+            Harness::Claude,
+        ),
+        (&["hook", "prompt", "--harness", "agy"][..], Harness::Agy),
+        (
+            &["hook", "prompt", "--harness", "hermes"][..],
+            Harness::Hermes,
+        ),
+    ] {
+        let top = ok(args);
+        let m = top.subcommand_matches("hook").unwrap();
+        assert_eq!(crate::cli::hook::harness_of(m), want, "{args:?}");
+    }
+    assert_eq!(fail(&["hook", "prompt", "--harness", "codex"]).0, 2);
+    assert_eq!(
+        fail(&["hook", "prompt", "--agy", "--harness", "claude"]).0,
+        2
+    );
     assert_eq!(fail(&["hook"]).0, 2);
     assert_eq!(fail(&["hook", "nothing"]).0, 2);
 

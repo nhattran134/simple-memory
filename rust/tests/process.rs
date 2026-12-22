@@ -1,6 +1,6 @@
 //! `service::capture::run_process` against CPython 3.15.1 `subprocess.run(..., capture_output=True,
 //! timeout=...)`. Each expected text is the uv interpreter's output for the same call (lane F6
-//! probes). Runtime files live under /tmp/sm-parity-f6/.
+//! probes), except a timeout poll cannot take, which sm refuses in its own words. Runtime files live under /tmp/sm-parity-f6-<pid>-<test>/ while a test runs.
 
 use std::time::Instant;
 
@@ -9,7 +9,24 @@ use simple_memory::service::capture::{
     Run, called_process_error, capture_sessions_val, run_process,
 };
 
-const SCRATCH: &str = "/tmp/sm-parity-f6";
+/// One folder per test and process, so two suites that run at once (two agents, two worktrees)
+/// do not overwrite each other's pid file or remove each other's folders. The folder goes when
+/// the test ends, pass or fail, so runs leave nothing in /tmp.
+struct Scratch(String);
+
+impl Scratch {
+    fn new(test: &str) -> Scratch {
+        let dir = format!("/tmp/sm-parity-f6-{}-{test}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn argv(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
@@ -70,8 +87,8 @@ fn a_child_that_closes_its_pipes_and_keeps_running_times_out_in_the_wait() {
 
 #[test]
 fn a_timeout_kills_the_child() {
-    std::fs::create_dir_all(SCRATCH).unwrap();
-    let pid_file = format!("{SCRATCH}/kill-pid");
+    let scratch = Scratch::new("kill");
+    let pid_file = format!("{}/kill-pid", scratch.0);
     let script = format!("echo $$ > {pid_file}; exec sleep 30");
     let text = err_text(&Run {
         argv: argv(&["sh", "-c", &script]),
@@ -131,7 +148,7 @@ fn check_on_a_non_zero_exit_prints_the_list_without_quotes() {
 }
 
 #[test]
-fn timeouts_poll_cannot_take_raise_as_python() {
+fn a_timeout_poll_cannot_take_is_refused_in_plain_words() {
     let t = |timeout: f64| {
         err_text(&Run {
             argv: argv(&["true"]),
@@ -140,22 +157,10 @@ fn timeouts_poll_cannot_take_raise_as_python() {
             ..Default::default()
         })
     };
-    assert_eq!(
-        t(f64::NAN),
-        "ValueError: cannot convert float NaN to integer"
-    );
-    assert_eq!(
-        t(f64::INFINITY),
-        "OverflowError: cannot convert float infinity to integer"
-    );
-    assert_eq!(
-        t(1e300),
-        "OverflowError: timestamp out of range for C PyTime_t"
-    );
-    assert_eq!(
-        t(9.3e9),
-        "OverflowError: timestamp out of range for C PyTime_t"
-    );
+    assert_eq!(t(f64::NAN), "ValueError: timeout is not a number");
+    assert_eq!(t(f64::INFINITY), "OverflowError: timeout is too large");
+    assert_eq!(t(1e300), "OverflowError: timeout is too large");
+    assert_eq!(t(9.3e9), "OverflowError: timeout is too large");
     assert_eq!(t(9.2e9), "OverflowError: timeout is too large");
     assert_eq!(t(2147484.0), "OverflowError: timeout is too large");
     assert_eq!(
@@ -383,8 +388,8 @@ fn a_nul_in_argv_or_cwd_is_a_value_error() {
 
 #[test]
 fn a_cwd_that_chdir_refuses_is_named() {
-    std::fs::create_dir_all(SCRATCH).unwrap();
-    let file = format!("{SCRATCH}/cwd-file");
+    let scratch = Scratch::new("cwd");
+    let file = format!("{}/cwd-file", scratch.0);
     std::fs::write(&file, "").unwrap();
     let t = |prog: &str, cwd: &str| {
         err_text(&Run {
@@ -399,7 +404,7 @@ fn a_cwd_that_chdir_refuses_is_named() {
         t("true", &file),
         format!("NotADirectoryError: [Errno 20] Not a directory: '{file}'")
     );
-    let missing = format!("{SCRATCH}/no-such-dir");
+    let missing = format!("{}/no-such-dir", scratch.0);
     assert_eq!(
         t("/nope/x", &missing),
         format!("FileNotFoundError: [Errno 2] No such file or directory: '{missing}'")
@@ -407,7 +412,7 @@ fn a_cwd_that_chdir_refuses_is_named() {
     std::fs::remove_file(&file).unwrap();
     // A folder without search permission: chdir gives EACCES (Python: PermissionError).
     use std::os::unix::fs::PermissionsExt;
-    let nox = format!("{SCRATCH}/cwd-nox");
+    let nox = format!("{}/cwd-nox", scratch.0);
     std::fs::create_dir_all(&nox).unwrap();
     std::fs::set_permissions(&nox, std::fs::Permissions::from_mode(0o600)).unwrap();
     let got = t("true", &nox);
@@ -477,8 +482,9 @@ fn input_past_the_pipe_size() {
 fn a_malformed_prompt_hook_does_not_raise_before_a_claude_call() {
     // Python reads `hook_cfg.get("claude_bin")` at the first claude call only; with
     // cfg["prompt_hook"] = 5 a dry run and a run with no candidate both return 0 candidates.
-    let home = format!("{SCRATCH}/capture-home");
-    let root = format!("{SCRATCH}/capture-root");
+    let scratch = Scratch::new("capture");
+    let home = format!("{}/capture-home", scratch.0);
+    let root = format!("{}/capture-root", scratch.0);
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(

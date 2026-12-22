@@ -1,13 +1,13 @@
 use crate::config::db_path_for;
 use crate::core::item::Item;
 use crate::error::SmError;
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::items::get_item;
 
 /// `run_show(item_id, home=...)`.
 #[cfg(test)]
 pub fn run_show(item_id: &str, home: Option<&str>) -> Result<Item, SmError> {
-    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(home)?.to_string_lossy(), None)?;
     get_item(&conn, item_id.trim())?.ok_or_else(|| SmError::not_found(item_id))
 }
 
@@ -17,7 +17,7 @@ pub fn run_show_many<S: AsRef<str>>(
     item_ids: &[S],
     home: Option<&str>,
 ) -> Result<(Vec<Item>, Vec<String>), SmError> {
-    let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(home)?.to_string_lossy(), None)?;
     let mut ids: Vec<&str> = Vec::new();
     for i in item_ids
         .iter()

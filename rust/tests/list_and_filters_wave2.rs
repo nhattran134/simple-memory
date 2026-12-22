@@ -861,6 +861,33 @@ fn query_footer_preserves_and_quotes_flags_with_spaces_and_shell_metacharacters(
     assert_eq!(rows[0]["flags"]["source"], " task:a b;c , ");
     assert_eq!(rows[0]["flags"]["since"], "2026-06-10 00:00:00");
     assert_eq!(rows[0]["flags"]["until"], "2026-06-20 23:59:59");
+    assert_eq!(rows[0]["flags"]["in"], "");
+    assert_eq!(rows[0]["flags"]["include_history"], false);
+}
+
+#[test]
+fn query_usage_row_records_in_and_include_history() {
+    let (_d, home) = scratch();
+    write(
+        &home.join("config.toml"),
+        "[scopes]\n\"acme/globex\" = [\"repo:globex-web\"]\n",
+    );
+    let (code, _, err) = sm(
+        &home,
+        &[
+            "query",
+            "quasar",
+            "--in",
+            "acme/globex",
+            "--include-history",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let rows = usage_rows(&home);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["cmd"], "query");
+    assert_eq!(rows[0]["flags"]["in"], "acme/globex");
+    assert_eq!(rows[0]["flags"]["include_history"], true);
 }
 
 // ---------------------------------------------------------------- 4. sm list scopes, status, pagination, formats, usage.log

@@ -13,6 +13,7 @@ use crate::core::item::{Item, check_stored_as_of, epoch_to_as_of, new_item_id, v
 use crate::core::path::sorted_pathbufs;
 use crate::core::refs::{RefsArg, extract_refs, merge_refs};
 use crate::core::tags::append_tag;
+use crate::core::text::collapse_ws;
 use crate::error::{Base, SmError};
 use crate::sources::{PathScan, file_error, parse_each_paths};
 
@@ -769,7 +770,7 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
     let data = match load_yaml_single(&text) {
         Ok(v) => v,
         Err(msg) => {
-            let msg = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let msg = collapse_ws(&msg);
             return Err(SmError::value(format!("Malformed YAML: {msg}")));
         }
     };
@@ -837,9 +838,15 @@ pub fn parse_tasklog_file(path: &str) -> Result<Item, SmError> {
                 YamlOwned::Sequence(xs) => xs.iter().collect(),
                 YamlOwned::Mapping(m) => m.keys().collect(),
                 YamlOwned::Value(ScalarOwned::Boolean(_)) => {
-                    return Err(SmError::type_("'bool' object is not iterable"));
+                    return Err(SmError::type_(
+                        "commits holds true or false, which is not a commit id or a list of ids",
+                    ));
                 }
-                _ => return Err(SmError::type_("commits value is not iterable")),
+                _ => {
+                    return Err(SmError::type_(
+                        "commits holds a value that is not a commit id or a list of ids",
+                    ));
+                }
             };
             let mut out = Vec::new();
             for c in ids.into_iter().filter(|c| yaml_truthy(c)) {
@@ -1157,7 +1164,10 @@ mod tests {
         );
         let e =
             parse_tasklog_file(&write(d.path(), "e.yaml", b"id: e\ncommits: true\n")).unwrap_err();
-        assert_eq!(e.python_text(), "TypeError: 'bool' object is not iterable");
+        assert_eq!(
+            e.python_text(),
+            "TypeError: commits holds true or false, which is not a commit id or a list of ids"
+        );
     }
 
     #[test]

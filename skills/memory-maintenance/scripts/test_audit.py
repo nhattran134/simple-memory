@@ -144,6 +144,22 @@ class AuditScriptTest(unittest.TestCase):
             self.assertEqual(rep["storage"]["fts_fold_joined"], 0)
             self.assertEqual(rep["storage"]["fts_fold_count"], 0)
 
+    def test_detects_fts_raw_index_drift(self):
+        # items_raw reads title/body from items, so only its index can drift from items.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            con = _create_sm_db(home / "memory.db")
+            _insert_item(con, item_id="m_fts_1", title="FTS alignment target item")
+            con.execute("INSERT INTO items_raw(items_raw) VALUES('delete-all')")
+            con.commit()
+            con.close()
+
+            rep = audit.audit_home(home)
+            self.assertFalse(rep["storage"]["fts_aligned"])
+            self.assertEqual(rep["storage"]["fts_items_total"], 1)
+            self.assertEqual(rep["storage"]["fts_raw_matched"], 0)
+            self.assertEqual(rep["storage"]["fts_fold_joined"], 1)
+
     def test_detects_defects_log_quirks_and_never_writes_db(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)

@@ -1,17 +1,18 @@
 # simple-memory (`sm`)
 
-![A flock of paper cranes folded from ruled index cards rises over a sea of scale-pattern waves; one crane is aqua. Beside it, the line "memory db that can't be forgotten."](assets/banner.jpg)
+![A flock of paper cranes folded from ruled index cards rises over a sea of scale-pattern waves; one crane is aqua. Beside it, the line "memory db that can't be forgotten."](docs/assets/banner.jpg)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange.svg)](rust/rust-toolchain.toml)
-[![SQLite + FTS5](https://img.shields.io/badge/SQLite-FTS5%20bundled-003B57.svg)](DESIGN.md)
+[![SQLite + FTS5](https://img.shields.io/badge/SQLite-FTS5%20bundled-003B57.svg)](docs/DESIGN.md)
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%202026--07--28-10a37f.svg)](#mcp-server-sm-mcp)
+[![Changelog](https://img.shields.io/badge/changelog-docs%2FCHANGELOG.md-informational.svg)](docs/CHANGELOG.md)
 
 A single-binary SQLite + FTS5 memory store, prompt hook, and MCP server for coding agents.
 
 Store verified facts and architectural decisions from the shell with no embeddings or background daemons. Inject matching context automatically via prompt hooks in Claude Code and `agy` (Antigravity CLI), or query and write on demand from any MCP client.
 
-![How Simple Memory works](assets/flow.svg)
+![How Simple Memory works](docs/assets/flow.svg)
 
 ## Why simple-memory
 
@@ -23,10 +24,10 @@ Store verified facts and architectural decisions from the shell with no embeddin
 
 ## Install
 
-Install globally via npm (Node.js 18+) and initialize `~/.simple-memory/`:
+Install globally with npm or pnpm (Node.js 18+) and initialize `~/.simple-memory/`:
 
 ```sh
-npm install -g simple-memory
+npm install -g simple-memory    # or: pnpm add -g simple-memory
 sm init
 ```
 
@@ -38,7 +39,7 @@ npx simple-memory --help
 
 Prebuilt native Rust binaries ship through npm optional dependencies for macOS (`arm64` via `simple-memory-darwin-arm64`, `x64` via `simple-memory-darwin-x64`). On Linux (`x64` and `arm64`), `postinstall` falls back to GitHub Release tarballs when published; otherwise install from source with `./scripts/install.sh` below.
 
-Install globally with `npm install -g simple-memory` (not `npx`) before running `sm hooks print`, so hook and MCP configs point to a stable path. Make sure `node` is on the `PATH` seen by your hook and MCP hosts, or install the standalone native binary via `./scripts/install.sh` for minimal-`PATH` GUI hosts.
+Install globally with `npm install -g simple-memory` or `pnpm add -g simple-memory` (not `npx`) before running `sm hooks print`, so hook and MCP configs point to a stable path. Make sure `node` is on the `PATH` seen by your hook and MCP hosts, or install the standalone native binary via `./scripts/install.sh` for minimal-`PATH` GUI hosts.
 
 ### Upgrading
 
@@ -46,7 +47,7 @@ Check for a newer release or upgrade with `sm update`:
 
 ```sh
 sm update --check   # check npm for a newer version and refresh the local cache
-sm update           # run npm install -g simple-memory@latest for npm installs, or print the source-upgrade command
+sm update           # upgrade an npm install (npm install -g) or a pnpm install (pnpm add -g), or print the source-upgrade command
 ```
 
 The first command after an update that opens the store (`sm stats` does) moves `memory.db` to the new schema (version 3 now); the released 0.6.0 still reads and writes it. Copy `memory.db` first if you want the old file. The first catch-up can also store a new version of an imported file in two cases: an older build stored it with a secret in clear, or it is a task log with a one-key list line such as `- pool: 16`, which 0.6.0 stored as `{'pool': 16}` and this build stores as `pool: 16`. `inserted` counts each one; the old version stays as a superseded item (a secret included), and the next catch-up stores nothing.
@@ -191,7 +192,7 @@ Speaks JSON-RPC 2.0 over stdio (`MCP 2026-07-28` stateless metadata and `2024-11
 
 Both prompt-hook recall (`sm hook prompt`) and explicit lookup (`sm query` / `sm mcp`) converge on the same SQL filter, FTS5 + ref candidate pool, and rank/bias gate:
 
-![Ontology and retrieval gate](assets/ontology.svg)
+![Ontology and retrieval gate](docs/assets/ontology.svg)
 
 - **Hard scope filter (`--in`)**: `sm query "auth timeout" --in acme/globex` searches across all repos and keeps only items matching `acme/globex` or its descendants.
 - **Soft scope bias (`--bias scope:<path>`)**: `sm query "auth timeout" --bias scope:acme/globex` (or MCP `memory_query` `bias`, or `[query] default_bias`) keeps the normal repo result set, widens the FTS candidate pool to `100`, and adds `+0.3` (`BIAS_BOOST`) per matched scope without overriding exact `ref_hits`, `phrase`, or `accent` matches (reported as `why=...,bias:scope:acme/globex`). When `--bias` contains only `scope:<path>` tokens, they merge additively on top of `[query] default_bias` so durable kind, tag, and recency boosts stay active; pass `relevance` or another explicit kind/tag token (such as `--bias relevance,scope:acme/globex`) to replace the defaults. Stack parent and child paths (`--bias scope:acme,scope:acme/globex`) for hierarchical specificity.
@@ -253,10 +254,10 @@ Modules follow a downward architecture (`cli` -> `service` -> `store` / `sources
 | `sm backup [--keep N]` | Checked SQLite backup in `backups/` |
 | `sm doctor [--rebuild-fts] [--backfill-refs] [--imports]` | Verify SQLite integrity, rebuild FTS5, backfill refs, or audit unimported files |
 | `sm stats [--days N] [--format text\|json]` | Store counts (active, superseded, retired), recall open rate, catch-up runs, backups, and `[scopes]` rollup |
-| `sm hook prompt [--agy]` | Harness hook reading prompt JSON on stdin |
+| `sm hook prompt [--harness claude\|agy\|hermes]` | Harness hook reading prompt JSON on stdin (`--agy` is `--harness agy`; `hermes` reads the `pre_llm_call` prompt from `extra.user_message`, prints `{"context": ...}` and keeps its own session state) |
 | `sm hooks print claude-code\|agy\|mcp` | Print harness configuration JSON to stdout |
 | `sm mcp` | Run JSON-RPC 2.0 MCP server on stdio |
-| `sm update [--check]` | Check npm for a newer release and upgrade npm installs (or print the source-upgrade command) |
+| `sm update [--check]` | Check npm for a newer release and upgrade npm or pnpm installs (or print the source-upgrade command) |
 | `sm --version`, `sm -v` | Print installed binary version |
 
 </details>
@@ -275,7 +276,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 | `inserted` | items stored in this run |
 | `failed_rows` | files or rows that could not be imported (`sm doctor --imports` names the files) |
 | `unreadable` | files that could not be parsed (sessions: a transcript or agy log that is not UTF-8, such as one cut inside a character; read again once it changes) |
-| `unmapped` | memory files, or Claude Code sessions, whose folder maps to no repo (set `[repos] roots`); an agy conversation takes the repo its tool-call paths name most, else `unassigned` |
+| `unmapped` | memory files, or Claude Code sessions, whose folder maps to no repo (set `[repos] roots`); an agy conversation takes the repo its tool-call paths name most, else it counts here too |
 | `stored_tasks_without_file`, `stored_without_file` | active items whose file is gone |
 | `added`, `updated`, `retired`, `unchanged` | memory files: new item, changed item, item retired because its file is gone, no change |
 | `made`, `deleted`, `items` | backup: copies made, old copies removed, items in the copy |
@@ -284,7 +285,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 | `scanned`, `unchanged`, `active` | sessions: transcripts read, already seen, still in use |
 | `headless`, `light`, `covered` | sessions that need no card: no prompt (or an agy run that `agy-dispatch.sh` started, listed in `~/.gemini/agy-ledger.jsonl`), few prompts and no commit (agy: under `min_prompts`, commit or not), an item already covers it |
 | `candidates`, `carded`, `plain` | sessions: cards wanted, cards stored, cards made without Haiku |
-| `candidates`, `retired`, `in_worktree`, `on_branch`, `no_folder` | retire_missing: task items whose file is gone; retired; kept because the file is in another checkout or on a branch; repo folder not found |
+| `candidates`, `retired`, `in_worktree`, `on_branch`, `no_folder`, `guard_skipped` | retire_missing: task items whose file is gone; retired; kept because the file is in another checkout or on a branch; repo folder not found; 1 when over a fifth of 5+ candidates have no folder, so none retired |
 | `deleted` | prune: hook state files older than 14 days removed |
 
 </details>
@@ -297,7 +298,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 - `[repos] roots`: Parent directories whose direct children map workspace/transcript folders to repo keys (`[repo_aliases]` maps aliases such as worktrees).
 - `[query] default_bias`: Default is `["recency", "fact", "decision", "learning", "executed", "verified", "decided", "client-stated"]`. Accepts the same tokens as `--bias`, including `scope:<path>` (for example `"scope:acme/globex"`). Explicit `--bias` with only `scope:<path>` tokens merges on top of `default_bias`; set `["relevance"]` to disable recency, kind/tag, and automatic prompt-hook scope bias.
 - `[prompt_hook]`: `enabled`, `model` (`"haiku"` or `"none"`), `timeout`, `limit`, `claude_bin`, `extra_stopwords`, `min_idf` (default `3.0`; `0.0` disables), `local_min_idf` (when left out, `8.0` capped at `2 × ln(items in scope)` so two words found in one item each always clear it; a value you set is used as set, `8.0` included; `0.0` disables), and `[prompt_hook.projects]` project codes.
-- `[catch_up]`: `enabled`, `interval_minutes` (default `10`).
+- `[catch_up]`: `enabled`, `interval_minutes` (default `10`), `skip_if_env` (env var names, default `[]`: when one of them is set to a value other than `""` or `"0"`, the prompt hook starts no catch-up, for example in wrapped or sandboxed agent runs).
 - `[upkeep]`: `tasklog_roots` and `handoff_dirs`.
 - `[capture]`: `enabled` (off by default; turning it on sends transcript excerpts to Haiku; while it is off, `sm import sessions` writes no card and only `--dry-run` runs), `root` (`~/.claude/projects`), `agy_root` (`~/.gemini/antigravity-cli/brain`, agy conversation logs; `""` turns it off, a missing folder reads nothing), `omp_root` (`~/.omp/agent/sessions`, OMP session files; the repo comes from each session's cwd; `""` turns it off, a missing folder reads nothing), `idle_minutes`, `since_days`, `min_prompts` (a handoff, resume or branch of an OMP session needs one new prompt for its first card), `max_per_run`, `model`, `timeout`, `dialogue_chars`, `live` (on by default, and like cards it runs only while `enabled` is on: a session still in progress gets a live item, its latest turns as written with no model call, so search finds the work at once; its card replaces it once the session is quiet, and a session never gets its own live item back from recall), `max_active_hours` (3: a session busy this long without a quiet spell is carded anyway; 0 never).
 - `[automemory]`: `enabled`, `root` (`~/.claude/projects`).
@@ -308,6 +309,8 @@ Environment variables:
 - `SIMPLE_MEMORY_HOME`: Override `~/.simple-memory`.
 - `SM_UTC_OFFSET`: Explicit offset (`+00:00`, `-05:00`, `Z`, `+0530`) overriding OS local timezone (`localtime_r`).
 - `SM_PROMPT_HOOK=0`: Disable prompt-hook recall and background catch-up for one process tree (such as subagent runs).
+- `SM_SKIP_CATCHUP=1`: Keep prompt-hook recall but start no background catch-up (any value other than `""`, `0` or `false` counts).
+- A headless Claude Code run (`claude -p` or the SDK, which set `CLAUDE_CODE_ENTRYPOINT` to `sdk-...`) gets no prompt-hook recall, starts no background catch-up and calls no model. `SM_PROMPT_HOOK=1` turns recall on for such a run. An agy hook ignores this variable.
 - `SM_BINARY_PATH`: Explicit path to a `sm` binary for the npm wrapper; exits with an error if the path does not exist instead of falling back.
 - `SM_SKIP_DOWNLOAD=1`: Skip the npm `postinstall` GitHub Release binary fallback download.
 - `SM_NO_UPDATE_CHECK=1`: Disable the npm wrapper's 24-hour interactive update reminder.

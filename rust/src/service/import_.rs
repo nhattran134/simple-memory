@@ -12,7 +12,7 @@ use crate::core::item::Item;
 use crate::core::path::{expand_tilde, file_name_str, normalize_path, path_mtime};
 use crate::core::redact::redact_text;
 use crate::core::text::{char_slice, format_float, quote_str};
-use crate::error::SmError;
+use crate::error::{AtKey, SmError};
 
 use crate::sources::PathScan;
 use crate::sources::automemory::{
@@ -26,15 +26,15 @@ use crate::store::items::{put_items_batch, retire_item, sync_source_items};
 
 // ---------------------------------------------------------------- config values
 
-pub(crate) fn toml_type_name(v: &toml::Value) -> &'static str {
+/// A config value's kind in plain words, for error messages a person reads.
+pub(crate) fn toml_kind(v: &toml::Value) -> &'static str {
     match v {
-        toml::Value::String(_) => "str",
-        toml::Value::Integer(_) => "int",
-        toml::Value::Float(_) => "float",
-        toml::Value::Boolean(_) => "bool",
-        toml::Value::Datetime(_) => "datetime",
-        toml::Value::Array(_) => "list",
-        toml::Value::Table(_) => "dict",
+        toml::Value::String(_) => "text",
+        toml::Value::Integer(_) | toml::Value::Float(_) => "a number",
+        toml::Value::Boolean(_) => "true or false",
+        toml::Value::Datetime(_) => "a date",
+        toml::Value::Array(_) => "a list",
+        toml::Value::Table(_) => "a table",
     }
 }
 
@@ -70,10 +70,7 @@ pub(crate) fn toml_iterate(v: &toml::Value) -> Result<Vec<toml::Value>, SmError>
             .chars()
             .map(|c| toml::Value::String(c.to_string()))
             .collect()),
-        other => Err(SmError::type_(format!(
-            "'{}' object is not iterable",
-            toml_type_name(other)
-        ))),
+        other => Err(SmError::type_(format!("{other} is not a list"))),
     }
 }
 
@@ -82,8 +79,7 @@ pub(crate) fn cfg_get_val<'a>(v: &'a toml::Value, key: &str) -> Result<&'a toml:
     match v {
         toml::Value::Table(t) => t.get(key).ok_or_else(|| SmError::key(key)),
         other => Err(SmError::type_(format!(
-            "'{}' object is not subscriptable",
-            toml_type_name(other)
+            "{other} is not a table, so it has no key '{key}'"
         ))),
     }
 }
@@ -108,16 +104,11 @@ pub(crate) fn float_of_val(v: &toml::Value) -> Result<f64, SmError> {
         toml::Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
         toml::Value::Float(x) => Ok(*x),
         toml::Value::Integer(i) => Ok(*i as f64),
-        toml::Value::String(s) => s.trim().parse::<f64>().map_err(|_| {
-            SmError::value(format!(
-                "could not convert string to float: {}",
-                quote_str(s)
-            ))
-        }),
-        other => Err(SmError::type_(format!(
-            "float() argument must be a string or a real number, not '{}'",
-            toml_type_name(other)
-        ))),
+        toml::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| SmError::value(format!("{} is not a number", quote_str(s)))),
+        other => Err(SmError::type_(format!("{other} is not a number"))),
     }
 }
 
@@ -128,25 +119,18 @@ pub(crate) fn int_of_val(v: &toml::Value) -> Result<i64, SmError> {
         toml::Value::Integer(i) => Ok(*i),
         toml::Value::Float(x) => {
             if x.is_nan() {
-                return Err(SmError::value("cannot convert float NaN to integer"));
+                return Err(SmError::value("nan is not a whole number"));
             }
             if x.is_infinite() {
-                return Err(SmError::overflow(
-                    "cannot convert float infinity to integer",
-                ));
+                return Err(SmError::overflow("inf is not a whole number"));
             }
             Ok(x.trunc() as i64)
         }
-        toml::Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
-            SmError::value(format!(
-                "invalid literal for int() with base 10: {}",
-                quote_str(s)
-            ))
-        }),
-        other => Err(SmError::type_(format!(
-            "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-            toml_type_name(other)
-        ))),
+        toml::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| SmError::value(format!("{} is not a whole number", quote_str(s)))),
+        other => Err(SmError::type_(format!("{other} is not a whole number"))),
     }
 }
 
@@ -155,8 +139,7 @@ pub(crate) fn path_of_val(v: &toml::Value) -> Result<PathBuf, SmError> {
     match v {
         toml::Value::String(s) => Ok(normalize_path(s)),
         other => Err(SmError::type_(format!(
-            "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'",
-            toml_type_name(other)
+            "{other} is not a path; write the path in quotes"
         ))),
     }
 }
@@ -534,7 +517,8 @@ pub fn run_automemory_import(
     let am_root = match root {
         Some(r) => expand_tilde(r)?,
         None => {
-            let raw = path_of_val(cfg2_val(&cfg, "automemory", "root")?)?;
+            let raw =
+                path_of_val(cfg2_val(&cfg, "automemory", "root")?).at_key("automemory", "root")?;
             expand_tilde(&raw.to_string_lossy())?
         }
     };
@@ -605,18 +589,26 @@ mod tests {
             float_of_val(&toml::Value::Array(vec![]))
                 .unwrap_err()
                 .python_text(),
-            "TypeError: float() argument must be a string or a real number, not 'list'"
+            "TypeError: [] is not a number"
         );
         assert_eq!(
             float_of_val(&toml::Value::String("x".into()))
                 .unwrap_err()
                 .python_text(),
-            "ValueError: could not convert string to float: 'x'"
+            "ValueError: 'x' is not a number"
         );
         assert_eq!(int_of_val(&toml::Value::Float(7.9)).unwrap(), 7);
         assert_eq!(
-            path_of_val(&toml::Value::Integer(3)).unwrap_err().class,
-            "TypeError"
+            path_of_val(&toml::Value::Integer(3))
+                .unwrap_err()
+                .python_text(),
+            "TypeError: 3 is not a path; write the path in quotes"
+        );
+        assert_eq!(
+            int_of_val(&toml::Value::Array(vec![]))
+                .unwrap_err()
+                .python_text(),
+            "TypeError: [] is not a whole number"
         );
     }
 

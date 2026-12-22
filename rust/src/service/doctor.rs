@@ -17,7 +17,8 @@ use crate::core::path::{
 use crate::core::redact::redact_for_store;
 use crate::core::tags::has_retired_tag;
 use crate::core::text::char_slice;
-use crate::error::{Base, SmError};
+use crate::core::text::collapse_ws;
+use crate::error::{AtKey, Base, SmError};
 use crate::service::backup::auto_backups;
 use crate::service::import_::{
     CopyKey, OnePerSource, automemory_without_file, cfg_get_val, cfg_on_val, cfg2_val, path_of_val,
@@ -69,7 +70,7 @@ pub const FIX_ENTRY: &str = "; fix or remove it in [upkeep] ";
 /// `Path(raw).expanduser().resolve()` of an `[upkeep] <key>` entry, which must be a folder; a
 /// missing one names the key and the config file to fix.
 fn config_dir(raw: &toml::Value, key: &str, home: Option<&str>) -> Result<PathBuf, SmError> {
-    let p = path_of_val(raw)?;
+    let p = path_of_val(raw).at_key("upkeep", key)?;
     let root = resolve_path(&expand_tilde(&p.to_string_lossy())?)?;
     if !root.is_dir() {
         let cfg = home_dir_for(home)?.join("config.toml");
@@ -97,7 +98,7 @@ pub fn is_missing_entry(e: &SmError) -> bool {
 pub fn repo_folder_roots_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     let mut lines = Vec::new();
     for raw in toml_iterate(cfg_get_val(cfg_get_val(cfg, "upkeep")?, "tasklog_roots")?)? {
-        let p = path_of_val(&raw)?;
+        let p = path_of_val(&raw).at_key("upkeep", "tasklog_roots")?;
         let root = resolve_path(&expand_tilde(&p.to_string_lossy())?)?;
         if root.join("docs/tasklog").is_dir() {
             let parent = root
@@ -220,7 +221,7 @@ fn sorted_unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// A task log or handoff the parser refused, as doctor lists it: an error raised while reading,
 /// parsing or converting one file is that file's problem, never the end of the scan.
 fn unreadable_row(f: &Path, e: &SmError) -> String {
-    let msg = e.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let msg = collapse_ws(&e.msg);
     format!("{}: {}", f.display(), char_slice(&msg, None, Some(160)))
 }
 
@@ -383,7 +384,7 @@ fn automemory_lag(conn: &Connection, cfg: &toml::Value) -> Result<Option<Automem
     if !cfg_on_val(cfg, "automemory", "enabled")? {
         return Ok(None);
     }
-    let raw = path_of_val(cfg2_val(cfg, "automemory", "root")?)?;
+    let raw = path_of_val(cfg2_val(cfg, "automemory", "root")?).at_key("automemory", "root")?;
     let root = expand_tilde(&raw.to_string_lossy())?;
     let plan = plan_automemory(&root, &aliases_val(cfg), &roots_of_val(cfg)?)?;
     let current =

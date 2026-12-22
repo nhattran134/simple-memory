@@ -94,12 +94,12 @@ fn migration_0002_upgrades_v1_store_and_indexes_drive_query_plans() {
         assert!(!pre_indexes.contains(&"items_superseded_by".to_string()));
     }
 
-    // Reopening via connect() upgrades v1 -> v3, creates all 3 indexes, and preserves all rows.
+    // Reopening via connect() upgrades v1 -> v4, creates all 3 indexes, and preserves all rows.
     let conn = connect(db_path.to_str().unwrap(), None).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let post_indexes = index_names(&conn);
     for idx in ["items_status_repo", "items_source", "items_superseded_by"] {
         assert!(
@@ -145,7 +145,7 @@ fn migration_0002_upgrades_v1_store_and_indexes_drive_query_plans() {
     let version2: i64 = conn2
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version2, 3);
+    assert_eq!(version2, 4);
 }
 
 // ------------------------------------------------------------------ sm retire

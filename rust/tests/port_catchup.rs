@@ -270,6 +270,28 @@ fn catchup_runs_every_part_and_logs_one_row() {
 }
 
 #[test]
+fn a_catchup_row_names_its_caller_and_cwd() {
+    // two catch-ups that saw different files could not be told apart; the row now says who
+    // started it: the hook passes its own parent (the harness) in SM_CATCHUP_CALLER
+    let e = env();
+    let (code, _, err) = common::sm_env(
+        &e.home,
+        &["import", "catch-up", "--quiet"],
+        &[("SM_CATCHUP_CALLER", "4242")],
+    );
+    assert_eq!(code, 0, "{err}");
+    let row = log_rows(&e.home).into_iter().last().expect("a row");
+    assert_eq!(row["caller_pid"], json!(4242));
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(row["cwd"], json!(cwd.to_string_lossy()));
+    // no SM_CATCHUP_CALLER: the process's own parent, this test
+    let (code, _, err) = sm(&e.home, &["import", "catch-up", "--quiet"]);
+    assert_eq!(code, 0, "{err}");
+    let row = log_rows(&e.home).into_iter().last().expect("a row");
+    assert_eq!(row["caller_pid"], json!(std::process::id()));
+}
+
+#[test]
 fn catchup_says_it_skipped_while_another_holds_the_lock() {
     let e = env();
     let held = hold_catchup_lock(&e.home);
@@ -2326,14 +2348,13 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
     for f in &olds {
         write(f, "");
     }
-    let others = [
-        "memory-20260101-000000-pre-refs.db",
-        "memory-20260101-000000-auto.db-wal",
-        "config-x.toml",
-    ];
+    let others = ["memory-20260101-000000-pre-refs.db", "config-x.toml"];
     for n in others {
         write(&bdir.join(n), "");
     }
+    // the sidecar of the copy the prune removes goes with it
+    let sidecar = bdir.join("memory-20260101-000000-auto.db-wal");
+    write(&sidecar, "");
     let res = run_backup_keep(Some(7), e.h()).unwrap();
     assert_eq!(
         (res.quick_check.as_str(), res.items, res.deleted.clone()),
@@ -2359,6 +2380,7 @@ fn backup_copies_checks_and_keeps_the_newest_auto_copies() {
     want.extend(others.iter().map(|s| s.to_string()));
     want.sort();
     assert_eq!(left, want);
+    assert!(!sidecar.exists());
     let copy = rusqlite::Connection::open(&res.path).unwrap();
     let titles: Vec<String> = copy
         .prepare("SELECT title FROM items")

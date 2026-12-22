@@ -8,14 +8,14 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
 use crate::config::{db_path_for, home_dir_for, load_config_value, scope_matchers, scopes_val};
-use crate::core::json::{json_py_str, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{json_kind, json_py_str, json_truthy, loads_lenient};
 use crate::core::path::read_text_replace;
 use crate::core::text::{format_float, round_ndigits, splitlines};
 use crate::error::SmError;
 use crate::service::backup::{auto_backups, backup_age_hours};
 use crate::service::upkeep::{STALE_DAYS, STALE_TAGS, run_stale};
 use crate::service::usage::USAGE_LOG;
-use crate::store::connect::connect;
+use crate::store::connect::connect_readonly;
 use crate::store::search::{Filters, count_scope};
 use crate::store::stats::{item_labels, store_counts};
 
@@ -110,8 +110,7 @@ fn ids_of(r: &Value, key: &str) -> Result<Vec<String>, SmError> {
         Some(Value::Object(m)) => Ok(m.keys().cloned().collect()),
         Some(Value::String(s)) => Ok(s.chars().map(String::from).collect()),
         Some(other) => Err(SmError::type_(format!(
-            "'{}' object is not iterable",
-            json_type_name(other)
+            "usage.log field '{key}' holds {other}, which is not a list of ids"
         ))),
     }
 }
@@ -342,7 +341,10 @@ fn catch_up(home: &Path, since: i64) -> Result<CatchUp, SmError> {
         let Value::Object(items) = p else {
             return Err(SmError::from_python(
                 "AttributeError",
-                format!("'{}' object has no attribute 'items'", json_type_name(p)),
+                format!(
+                    "catchup.log: a row's parts is {}, not an object",
+                    json_kind(p)
+                ),
             ));
         };
         for (name, part) in items {
@@ -436,7 +438,7 @@ pub fn run_stats(days: f64, home: Option<&str>, now: Option<f64>) -> Result<Stat
         .collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top.truncate(NEVER_OPENED_TOP);
-    let conn = connect(&db_path_for(Some(&h_str))?.to_string_lossy(), None)?;
+    let conn = connect_readonly(&db_path_for(Some(&h_str))?.to_string_lossy(), None)?;
     let store = store_counts(&conn)?;
     let paths = scopes_val(&load_config_value(Some(&h_str))?)?;
     let active_in = |p: &[&str]| -> Result<i64, SmError> {
@@ -601,6 +603,7 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::connect::connect;
 
     #[test]
     fn days_must_be_in_range() {

@@ -57,6 +57,8 @@ impl Env {
             .env("HOME", self.dir.path())
             .env("SIMPLE_MEMORY_HOME", self.home())
             .env_remove("SM_PROMPT_HOOK")
+            .env_remove("SM_SKIP_CATCHUP")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .current_dir(self.dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -177,6 +179,86 @@ fn cli_hook_prints_valid_output_for_both_harnesses() {
 }
 
 #[test]
+fn a_hermes_hook_reads_pre_llm_call_and_answers_with_top_level_context() {
+    // Hermes's shell hook sends `pre_llm_call` with the prompt under `extra.user_message` and
+    // reads `{"context": ...}` back; Claude Code's `hookSpecificOutput` would be ignored there.
+    let env = Env::new("");
+    let claude = env.fake_claude("R6 pruning");
+    std::fs::write(
+        env.home() + "/config.toml",
+        format!("{OFF}[prompt_hook]\nclaude_bin = \"{claude}\"\n"),
+    )
+    .unwrap();
+    env.put("R6 stays reverted: narrowing prune_stale() loses old catches");
+    let pre_llm_call = |prompt: &str| {
+        serde_json::json!({
+            "hook_event_name": "pre_llm_call",
+            "session_id": "s-hermes-1",
+            "cwd": "/nonexistent-sm-r2",
+            "extra": {"user_message": prompt, "is_first_turn": true},
+        })
+        .to_string()
+    };
+    let (code, out, err) = env.run(
+        &["hook", "prompt", "--harness", "hermes"],
+        &pre_llm_call("is R6 reverted yet"),
+        &[],
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let obj = v.as_object().unwrap();
+    assert_eq!(obj.keys().collect::<Vec<_>>(), ["context"], "{out}");
+    let ctx = v["context"].as_str().unwrap();
+    assert!(
+        ctx.contains("query \"R6 pruning\"") && ctx.contains("R6 stays reverted"),
+        "{ctx}"
+    );
+    // nothing to inject, or a payload that does not parse: no output at all
+    let (code, out, _) = env.run(
+        &["hook", "prompt", "--harness", "hermes"],
+        &pre_llm_call("ok"),
+        &[],
+    );
+    assert_eq!((code, out.as_str()), (0, ""));
+    let (code, out, err) = env.run(&["hook", "prompt", "--harness", "hermes"], "not json", &[]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(err.starts_with("sm hook: "), "{err}");
+}
+
+#[test]
+fn a_headless_claude_run_calls_no_model_unless_the_switch_turns_it_on() {
+    let env = Env::new("");
+    let claude = env.fake_claude("R6");
+    std::fs::write(
+        env.home() + "/config.toml",
+        format!("{OFF}[prompt_hook]\nclaude_bin = \"{claude}\"\n"),
+    )
+    .unwrap();
+    env.put("R6 stays reverted: narrowing prune_stale() loses old catches");
+    let ran = format!("{}/claude-ran", env.dir.path().display());
+    let (code, out, _) = env.run(
+        &["hook", "prompt"],
+        &payload("is R6 reverted yet"),
+        &[("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")],
+    );
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(!Path::new(&ran).exists(), "claude -p: no Haiku call");
+    let (code, out, _) = env.run(
+        &["hook", "prompt"],
+        &payload("is R6 reverted yet"),
+        &[
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+            ("SM_PROMPT_HOOK", "1"),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("R6 stays reverted"),
+        "SM_PROMPT_HOOK=1 brings recall back: {out}"
+    );
+}
+
+#[test]
 fn run_prompt_hook_sm_prompt_hook_zero_calls_no_model() {
     // test_run_prompt_hook_off_switches, the SM_PROMPT_HOOK=0 half
     let env = Env::new("");
@@ -221,6 +303,58 @@ fn catch_up_starts_detached_only_when_the_stamp_is_missing_or_old() {
 }
 
 #[test]
+fn a_catch_up_the_hook_starts_names_the_harness_that_ran_the_hook() {
+    // This test process plays the harness: the hook is its child, so the catch-up row must name
+    // this process, not the hook (gone by then) or the detached catch-up's own parent.
+    let env = Env::new("[prompt_hook]\n");
+    env.run(
+        &["hook", "prompt"],
+        &payload("ok"),
+        &[("SM_CATCHUP_CALLER", "")],
+    );
+    env.wait_for_children(1);
+    let log = std::fs::read_to_string(format!("{}/catchup.log", env.home())).unwrap();
+    let row: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        row["caller_pid"],
+        serde_json::json!(std::process::id()),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_relative_home_starts_a_catch_up_in_that_home_not_a_nested_copy() {
+    // SIMPLE_MEMORY_HOME=relhome resolves against the hook's cwd; the child starts inside the
+    // home, so it must get the absolute path or it reads and writes relhome/relhome.
+    let env = Env::new("");
+    let rel = env.dir.path().join("relhome");
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::write(rel.join("config.toml"), "[prompt_hook]\n").unwrap();
+    let (code, _, err) = env.run(
+        &["hook", "prompt"],
+        &payload("ok"),
+        &[("SIMPLE_MEMORY_HOME", "relhome")],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (good, nested) = (rel.join("catchup.log"), rel.join("relhome/catchup.log"));
+    for _ in 0..300 {
+        if good.exists() || nested.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !rel.join("relhome").exists(),
+        "the child made relhome/relhome"
+    );
+    assert!(
+        good.is_file(),
+        "the catch-up child wrote no catchup.log row"
+    );
+    assert!(rel.join("hook/catchup.stamp").is_file());
+}
+
+#[test]
 fn catch_up_interval_comes_from_config() {
     // test_catch_up_interval_comes_from_config. The hook touches the stamp before every start,
     // so the stamp mtime shows a start.
@@ -253,6 +387,37 @@ fn catch_up_off_switches_start_nothing() {
 }
 
 #[test]
+fn a_skip_env_var_keeps_recall_and_starts_no_catch_up() {
+    let env = Env::new(
+        "[catch_up]\nskip_if_env = [\"SM_TEST_WRAPPED_RUN\"]\n[prompt_hook]\nmodel = \"none\"\n",
+    );
+    env.put("R6 stays reverted: narrowing prune_stale() loses old catches");
+    let stamp = format!("{}/hook/catchup.stamp", env.home());
+    for extra in [
+        [("SM_SKIP_CATCHUP", "1")],
+        [("SM_SKIP_CATCHUP", "yes")],
+        [("SM_TEST_WRAPPED_RUN", "1")],
+    ] {
+        let (code, out, err) = env.run(&["hook", "prompt"], &payload("is R6 reverted yet"), &extra);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("R6 stays reverted"),
+            "recall still runs: {out}"
+        );
+        // The stamp is touched before every start, so its absence shows no start.
+        assert!(!Path::new(&stamp).exists(), "{extra:?}");
+    }
+    // "0", "false" and "" leave the switch off: the hook starts a catch-up as before
+    env.run(
+        &["hook", "prompt"],
+        &payload("ok"),
+        &[("SM_SKIP_CATCHUP", "false"), ("SM_TEST_WRAPPED_RUN", "0")],
+    );
+    assert!(Path::new(&stamp).is_file());
+    env.wait_for_children(1);
+}
+
+#[test]
 fn catch_up_child_holds_none_of_the_hooks_stdio() {
     // The harness waits for the hook's stdout and stderr to close, and its stdin stays open while
     // anyone holds it. With the store's write lock held, the catch-up child waits on it for
@@ -275,6 +440,7 @@ fn catch_up_child_holds_none_of_the_hooks_stdio() {
         .env("HOME", env.dir.path())
         .env("SIMPLE_MEMORY_HOME", env.home())
         .env_remove("SM_PROMPT_HOOK")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .current_dir(env.dir.path())
         .stdin(OwnedFd::from(theirs))
         .stdout(Stdio::piped())

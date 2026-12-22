@@ -14,6 +14,7 @@ use crate::core::json::{dumps_ascii, dumps_spaced, json_py_str, loads_strict};
 use crate::core::rank::DEFAULT_QUERY_LIMIT;
 use crate::core::refs::RefsArg;
 use crate::core::tags::{ALL_TAGS, VALID_KINDS, VALID_TAGS};
+use crate::core::text::collapse_ws;
 use crate::core::text::quote_str;
 use crate::error::{Base, SmError};
 use crate::service::amend::run_amend;
@@ -700,7 +701,7 @@ impl Server {
                 } else {
                     e.msg
                 };
-                let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = collapse_ws(&raw);
                 out.eprint(&format!("sm mcp: {name}: {text}"))?;
                 Ok(json!({
                     "content": [{

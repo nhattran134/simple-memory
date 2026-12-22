@@ -15,7 +15,7 @@ use crate::config::{
     Aliases, aliases_val, db_path_for, home_dir_for, project_dir_repo, resolve_repo, roots_val,
 };
 use crate::core::item::{Item, epoch_to_as_of, new_item_id, parse_as_of_epoch, validate_as_of};
-use crate::core::json::{dumps_sorted_ascii, json_truthy, json_type_name, loads_lenient};
+use crate::core::json::{dumps_sorted_ascii, json_kind, json_truthy, loads_lenient};
 use crate::core::path::{
     ensure_dir, expand_tilde, file_name_str, fs_path, glob_pattern, path_mtime, path_stem,
     read_text_strict,
@@ -23,9 +23,9 @@ use crate::core::path::{
 use crate::core::redact::redact_text;
 use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
 use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
-use crate::error::{Base, SmError};
+use crate::error::{AtKey, Base, SmError};
 use crate::service::import_::{
-    cfg_get_val, float_of_val, int_of_val, toml_py_str, toml_truthy, toml_type_name,
+    cfg_get_val, float_of_val, int_of_val, toml_kind, toml_py_str, toml_truthy,
 };
 use crate::sources::agy::{self, conversation_id, dispatched_ids, scan_agy};
 use crate::sources::omp::{self, scan_omp};
@@ -179,22 +179,20 @@ fn text_of(bytes: &[u8]) -> Result<String, SmError> {
 }
 
 /// The poll(2) timeout `selectors.PollSelector.select(timeout)` passes for a remaining time
-/// above 0: `math.ceil(timeout * 1e3)` ms (-1 for None), with the errors CPython 3.15.1 raises
-/// converting it.
+/// above 0: `math.ceil(timeout * 1e3)` ms (-1 for None). A timeout that is not a number, or too
+/// large for poll(2), is refused in plain words.
 fn poll_ms(remaining: Option<f64>) -> Result<libc::c_int, SmError> {
     let Some(t) = remaining else { return Ok(-1) };
     let ms = (t * 1e3).ceil();
     if ms.is_nan() {
-        return Err(SmError::value("cannot convert float NaN to integer"));
+        return Err(SmError::value("timeout is not a number"));
     }
     if ms.is_infinite() {
-        return Err(SmError::overflow(
-            "cannot convert float infinity to integer",
-        ));
+        return Err(SmError::overflow("timeout is too large"));
     }
     // PyTime_t counts i64 nanoseconds; poll(2) takes a C int of milliseconds.
     if ms > (i64::MAX / 1_000_000) as f64 {
-        return Err(SmError::overflow("timestamp out of range for C PyTime_t"));
+        return Err(SmError::overflow("timeout is too large"));
     }
     if ms > f64::from(libc::c_int::MAX) {
         return Err(SmError::overflow("timeout is too large"));
@@ -333,8 +331,28 @@ fn wait_left(
         .map_err(|e| SmError::from_io(&e, None))
 }
 
+/// How long the error path waits for a killed child to be reaped.
+const REAP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// SIGKILL the child's process group (the child leads it: `process_group(0)`), then the child
+/// itself in case the group is already gone, and reap it within `REAP_WAIT`: a grandchild that
+/// holds the pipes dies with it, and a child that cannot exit at once never holds the caller
+/// past its deadline.
+fn kill_and_reap(child: &mut std::process::Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) on the group the unreaped child leads; it touches no memory. The
+        // child is not reaped yet, so its pid, and the group id, still name it.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let until = std::time::Instant::now() + REAP_WAIT;
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn run_process(r: &Run) -> Result<Completed, SmError> {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     if r.argv.iter().chain(&r.cwd).any(|a| a.contains('\0')) {
         return Err(SmError::value("embedded null byte"));
     }
@@ -358,10 +376,8 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     });
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if r.timeout.is_some() {
-        // own group, so a timeout kill also reaches what the child started (sm-llm's claude/agy)
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    }
+    // its own process group, so a timeout also ends what it started (a shell's children)
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
         SmError::os(
             e.raw_os_error().unwrap_or(libc::ENOENT),
@@ -394,12 +410,7 @@ pub fn run_process(r: &Run) -> Result<Completed, SmError> {
     let (status, (out, err)) = match exchanged {
         Ok(v) => v,
         Err(e) => {
-            if r.timeout.is_some() {
-                // SAFETY: kill(2) on the group this function made; the child is not reaped yet, so the id is ours
-                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             return Err(e);
         }
     };
@@ -445,7 +456,7 @@ fn load_state(home: &Path) -> Result<Map<String, Value>, SmError> {
         other => Err(SmError::type_(format!(
             "{} holds {}, expected an object",
             path.display(),
-            json_type_name(&other)
+            json_kind(&other)
         ))),
     }
 }
@@ -488,7 +499,10 @@ fn json_get_attr<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, SmErr
         Value::Object(m) => Ok(m.get(key)),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", json_type_name(other)),
+            format!(
+                "found {} where an object with \"{key}\" belongs",
+                json_kind(other)
+            ),
         )),
     }
 }
@@ -617,7 +631,8 @@ fn agy_repo(scan: &SessionScan, aliases: &Aliases, roots: &RepoRoots) -> String 
             best = Some((repo, *n));
         }
     }
-    best.map_or_else(|| "unassigned".to_string(), |(r, _)| r.clone())
+    // "" as in `card_repo`: a conversation no path maps counts as unmapped, never as a card
+    best.map_or_else(String::new, |(r, _)| r.clone())
 }
 
 /// Where a transcript comes from; it picks the reader.
@@ -860,29 +875,40 @@ pub fn live_item(
 
 /// Delete every live item, and its state entry, whose session is not in `keep`: the sessions in
 /// progress this pass and those `max_per_run` stopped the pass before. The rest were judged, or
-/// their transcript is gone or aged out.
+/// their transcript is gone or aged out. A transcript this process may not stat (a sandboxed
+/// run) is not a gone one: its item and state entry stay for a run that can read it.
 fn sweep_live(
     conn: &Connection,
     state: &mut Map<String, Value>,
     keep: &HashSet<String>,
 ) -> Result<(), SmError> {
-    let sources: Vec<String> = conn
+    let rows: Vec<(String, String)> = conn
         .prepare(&format!(
-            "SELECT source FROM items WHERE source LIKE 'live:%' AND {LIVE_ONLY}"
+            "SELECT source, evidence FROM items WHERE source LIKE 'live:%' AND {LIVE_ONLY}"
         ))?
-        .query_map([], |r| r.get(0))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for source in sources {
-        if !keep.contains(&source[LIVE_PREFIX.len()..]) {
-            conn.execute(
-                &format!("DELETE FROM items WHERE source = ? AND {LIVE_ONLY}"),
-                [&source],
-            )?;
+    let mut denied: HashSet<String> = HashSet::new();
+    for (source, evidence) in rows {
+        let sid = &source[LIVE_PREFIX.len()..];
+        if keep.contains(sid) {
+            continue;
         }
+        if !evidence.is_empty()
+            && std::fs::metadata(&evidence)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            denied.insert(sid.to_string());
+            continue;
+        }
+        conn.execute(
+            &format!("DELETE FROM items WHERE source = ? AND {LIVE_ONLY}"),
+            [&source],
+        )?;
     }
     state.retain(|k, _| {
         k.strip_prefix(LIVE_PREFIX)
-            .is_none_or(|sid| keep.contains(sid))
+            .is_none_or(|sid| keep.contains(sid) || denied.contains(sid))
     });
     Ok(())
 }
@@ -1093,7 +1119,10 @@ fn toml_get_attr<'a>(v: &'a toml::Value, key: &str) -> Result<Option<&'a toml::V
         toml::Value::Table(t) => Ok(t.get(key)),
         other => Err(SmError::from_python(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", toml_type_name(other)),
+            format!(
+                "found {} where a table with \"{key}\" belongs",
+                toml_kind(other)
+            ),
         )),
     }
 }
@@ -1119,18 +1148,25 @@ pub fn capture_sessions_val(
         ));
     }
     let clock = now.unwrap_or_else(crate::clock::now_epoch);
-    let newest = clock - float_of_val(cfg_get_val(cap_cfg, "idle_minutes")?)? * 60.0;
+    let newest = clock
+        - float_of_val(cfg_get_val(cap_cfg, "idle_minutes")?).at_key("capture", "idle_minutes")?
+            * 60.0;
     let days = match since_days {
         Some(d) => d,
-        None => float_of_val(cfg_get_val(cap_cfg, "since_days")?)?,
+        None => {
+            float_of_val(cfg_get_val(cap_cfg, "since_days")?).at_key("capture", "since_days")?
+        }
     };
     let oldest = clock - days * 86400.0;
     let cap = match limit {
         Some(l) => Some(l),
         None if dry_run => None,
-        None => Some(int_of_val(cfg_get_val(cap_cfg, "max_per_run")?)?),
+        None => Some(
+            int_of_val(cfg_get_val(cap_cfg, "max_per_run")?).at_key("capture", "max_per_run")?,
+        ),
     };
-    let min_prompts = int_of_val(cfg_get_val(cap_cfg, "min_prompts")?)?;
+    let min_prompts =
+        int_of_val(cfg_get_val(cap_cfg, "min_prompts")?).at_key("capture", "min_prompts")?;
     // live items for sessions in progress; a session busy past `max_active_hours` (0: never) is
     // judged as a quiet one would be, so a session that never pauses still gets its card
     let live = toml_get_attr(cap_cfg, "live")?.is_none_or(toml_truthy);
@@ -1216,7 +1252,8 @@ pub fn capture_sessions_val(
             }
             let sid = origin.session_id(&path);
             unreached.remove(&sid);
-            let chars = int_of_val(cfg_get_val(cap_cfg, "dialogue_chars")?)?;
+            let chars = int_of_val(cfg_get_val(cap_cfg, "dialogue_chars")?)
+                .at_key("capture", "dialogue_chars")?;
             let headless_run = origin == Origin::Agy && dispatched.contains(&sid);
             let judged = match state.get(&sid) {
                 Some(seen) => {
@@ -1309,7 +1346,8 @@ pub fn capture_sessions_val(
             let card = (|| {
                 let dialogue = scan.dialogue.join("\n\n");
                 let model = toml_py_str(cfg_get_val(cap_cfg, "model")?);
-                let timeout = float_of_val(cfg_get_val(cap_cfg, "timeout")?)?;
+                let timeout =
+                    float_of_val(cfg_get_val(cap_cfg, "timeout")?).at_key("capture", "timeout")?;
                 let bin_v = hook_cfg
                     .map(|h| toml_get_attr(h, "claude_bin"))
                     .transpose()?
@@ -1418,6 +1456,65 @@ mod tests {
     }
 
     #[test]
+    fn sweep_live_keeps_an_item_whose_transcript_it_may_not_stat() {
+        let d = tempfile::tempdir().unwrap();
+        let conn = connect(&d.path().join("memory.db").to_string_lossy(), None).unwrap();
+        let locked = d.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let denied = locked.join("t-denied.jsonl");
+        std::fs::write(&denied, "{}").unwrap();
+        let mut state = Map::new();
+        for (sid, evidence) in [
+            ("s-denied", denied.clone()),
+            ("s-gone", d.path().join("t-gone.jsonl")),
+            ("s-kept", d.path().join("t-kept.jsonl")),
+        ] {
+            let mut it = Item::new(
+                &format!("m_{sid}"),
+                "r1",
+                "episode",
+                &format!("In progress: {sid}"),
+                &format!("the latest turns of {sid}"),
+                "executed",
+            );
+            it.tags = "session-live".into();
+            it.source = format!("{LIVE_PREFIX}{sid}");
+            it.evidence = evidence.to_string_lossy().into_owned();
+            let failed = put_items_batch(&conn, std::slice::from_ref(&it), false)
+                .unwrap()
+                .5;
+            assert!(failed.is_empty(), "{failed:?}");
+            live_set(&mut state, sid, 2, 1.0, 1.0);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root reads past a 0o000 folder: there is no denied stat to test then
+        let blocked = std::fs::metadata(&denied)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let keep: HashSet<String> = ["s-kept".to_string()].into();
+        let res = sweep_live(&conn, &mut state, &keep);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        res.unwrap();
+        let mut left: Vec<String> = conn
+            .prepare("SELECT source FROM items ORDER BY source")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut entries: Vec<String> = state.keys().cloned().collect();
+        entries.sort();
+        left.sort();
+        if blocked {
+            let want = ["live:s-denied", "live:s-kept"];
+            assert_eq!(left, want, "a denied stat is not a gone transcript");
+            assert_eq!(entries, want);
+        } else {
+            assert_eq!(left, ["live:s-kept"]);
+        }
+    }
+
+    #[test]
     fn parse_card_strips_prefixes_and_keeps_bullets() {
         let (t, b) =
             parse_card("## **Fix the loader**\n\n- Done: x\n* Open: y\nnot a bullet\n").unwrap();
@@ -1435,7 +1532,7 @@ mod tests {
         std::fs::write(state_path(home), "[]").unwrap();
         let e = load_state(home).unwrap_err().python_text();
         assert!(
-            e.starts_with("TypeError: ") && e.ends_with(" holds list, expected an object"),
+            e.starts_with("TypeError: ") && e.ends_with(" holds a list, expected an object"),
             "{e}"
         );
     }
@@ -1607,32 +1704,40 @@ mod tests {
     }
 
     #[test]
-    fn run_process_timeout_also_kills_the_childs_own_children() {
-        // sm-llm runs claude/agy as its child; a timeout must not leave them running
-        let dir = std::env::temp_dir().join(format!("sm-pgkill-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pidfile = dir.join("pid");
-        let r = Run {
-            argv: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!("/bin/sleep 30 & echo $! > {}; wait", pidfile.display()),
-            ],
+    fn a_timeout_kills_the_whole_process_group_and_returns_on_time() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("grandchild.pid");
+        // the grandchild holds the stdout pipe open, so the read waits for the timeout
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let started = std::time::Instant::now();
+        let e = run_process(&Run {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
             timeout: Some(0.5),
             text: true,
             ..Default::default()
-        };
-        assert!(run_process(&r).is_err());
+        })
+        .unwrap_err();
+        assert_eq!(e.class, "TimeoutExpired");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
         let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        // SAFETY: signal 0 only checks that the pid exists
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!alive, "grandchild {pid} outlived the timeout");
+        let alive = || {
+            // SAFETY: signal 0 only checks that the pid exists; it touches no memory.
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(), "the grandchild {pid} outlived the timeout");
     }
 
     #[test]

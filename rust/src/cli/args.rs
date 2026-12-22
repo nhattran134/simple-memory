@@ -597,11 +597,18 @@ fn command_tree() -> Command {
                         .value_parser(PossibleValuesParser::new(["prompt"]))
                         .help("Hook event"),
                 )
-                .arg(flag(
-                    "agy",
-                    "agy",
-                    "agy PreInvocation output instead of Claude Code UserPromptSubmit",
-                )),
+                .arg(choice_opt(
+                    "harness",
+                    "harness",
+                    &crate::service::recall::Harness::NAMES,
+                    Some("claude"),
+                    "Harness that runs the hook: claude (UserPromptSubmit output), agy \
+                     (PreInvocation output) or hermes (pre_llm_call payload and context output, own \
+                     session state)",
+                ))
+                .arg(
+                    flag("agy", "agy", "Same as --harness agy").conflicts_with("harness"),
+                ),
         )
         .subcommand(
             Command::new("doctor")

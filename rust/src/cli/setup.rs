@@ -20,7 +20,7 @@ pub fn run_init_cmd(out: &mut CliOut) -> Result<i32, SmError> {
             "next: if you have task logs or handoffs, set [upkeep] tasklog_roots and handoff_dirs in {}, then run sm import catch-up",
             home_dir_for(None)?.join("config.toml").display()
         ))?,
-        Err(e) => out.eprint(&format!("warning: {}", super::one_line(&e.msg)))?,
+        Err(e) => out.eprint(&format!("warning: {}", crate::core::text::collapse_ws(&e.msg)))?,
     }
     Ok(0)
 }

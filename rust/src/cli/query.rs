@@ -11,6 +11,7 @@ use crate::core::item::Item;
 use crate::core::json::dumps_spaced;
 use crate::core::rank::{BIAS_SCOPE_PREFIX, Why, clip, match_snippet};
 use crate::core::tags::retired_label;
+use crate::core::text::collapse_ws;
 use crate::error::SmError;
 use crate::service::query::{
     Lookup, QueryArgs, StrList, item_text, item_tokens, lookup_json, narrowing_flags, next_cmds,
@@ -168,6 +169,7 @@ impl QueryOwned {
             extra_scopes: StrList::None,
             home: None,
             cwd: None,
+            store: None,
         }
     }
 }
@@ -460,10 +462,7 @@ pub fn format_query_text(lk: &Lookup, footer: &[String]) -> String {
 
 /// One brief line: id, rank, repo, kind, tag, date, tokens and status, then the clipped title.
 pub fn brief_line(it: &Item, rank: i128) -> String {
-    let title = clip(
-        &it.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        HOOK_TITLE_CHARS,
-    );
+    let title = clip(&collapse_ws(&it.title), HOOK_TITLE_CHARS);
     let marker = status_marker(it).map_or_else(String::new, |m| format!(" [{m}]"));
     format!(
         "[{}] #{rank} {} {} {} {} ~{} tok{marker}: {title}",
@@ -550,7 +549,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         r => r?,
     };
     if !repo.is_empty() && !lookup.all_repos {
-        let conn = crate::store::connect::connect(
+        let conn = crate::store::connect::connect_readonly(
             &crate::config::db_path_for(None)?.to_string_lossy(),
             None,
         )?;
@@ -587,6 +586,11 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         ("format", text(str_arg(m, "format"))),
         ("limit", limit_text.0.clone()),
         ("all", bool_arg(m, "all_repos").to_string()),
+        ("in", text(&owned.scopes)),
+        (
+            "include_history",
+            bool_arg(m, "include_history").to_string(),
+        ),
     ];
     log_usage("query", &ids, lookup.repo.as_deref(), &flags, None)?;
     Ok(0)
