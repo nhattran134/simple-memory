@@ -2456,3 +2456,63 @@ fn empty_or_missing_omp_root_turns_the_source_off() {
         );
     }
 }
+
+#[test]
+fn a_root_list_cards_sessions_from_every_folder_and_a_missing_one_is_an_error() {
+    let env = Env::new();
+    // a second Claude config dir's projects folder, with its own session
+    let work = env.tmp.join("work-projects");
+    let mut rows = work_rows(&env.repo, 1);
+    rows.extend(commit_pair("c1", "[main abc1234] fix parser", false));
+    env.transcript(SID_A, &rows, NOW - 2.0 * HOUR);
+    write_rows(
+        &work.join("-tmp-alpha").join(format!("{SID_B}.jsonl")),
+        &rows,
+        NOW - 3.0 * HOUR,
+    );
+    let config = |roots: &str| {
+        common::write(
+            &env.home.join("config.toml"),
+            &format!(
+                "[capture]\nenabled = true\nroot = [{roots}]\nagy_root = \"\"\nomp_root = \"\"\n\
+                 [prompt_hook]\nclaude_bin = \"{}\"\n",
+                env.stub.join("claude").display()
+            ),
+        );
+        load_config_value(Some(env.home_str())).unwrap()
+    };
+    let gone = env.tmp.join("gone");
+    let err = capture_sessions_val(
+        Some(env.home_str()),
+        &config(&format!(
+            "\"{}\", \"{}\"",
+            env.root.display(),
+            gone.display()
+        )),
+        false,
+        None,
+        None,
+        Some(NOW),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("transcript root {} is not", gone.display())),
+        "{msg}"
+    );
+    assert!(cards(&env.home).is_empty());
+
+    let cfg = config(&format!(
+        "\"{}\", \"{}\"",
+        env.root.display(),
+        work.display()
+    ));
+    let res = env.capture(&cfg, NOW);
+    assert_eq!(n(&res, "carded"), 2);
+    let mut got = sources(&env.home);
+    got.sort();
+    assert_eq!(
+        got,
+        [format!("session:{SID_A}"), format!("session:{SID_B}")]
+    );
+}

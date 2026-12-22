@@ -144,6 +144,37 @@ pub(crate) fn path_of_val(v: &toml::Value) -> Result<PathBuf, SmError> {
     }
 }
 
+/// A root setting that takes one folder or a list of them, such as `[automemory] root`: a str
+/// is one path, a list is each of its str paths in order; anything else is the type error a
+/// single path gives.
+pub(crate) fn paths_of_val(v: &toml::Value) -> Result<Vec<PathBuf>, SmError> {
+    match v {
+        toml::Value::Array(items) => items.iter().map(path_of_val).collect(),
+        other => Ok(vec![path_of_val(other)?]),
+    }
+}
+
+/// `paths_of_val` with `~` expanded: the folders a root setting names, each once. An empty list
+/// is an error, so a slip in config.toml does not read nothing in silence.
+pub(crate) fn root_dirs_of_val(v: &toml::Value) -> Result<Vec<PathBuf>, SmError> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for p in paths_of_val(v)? {
+        let dir = expand_tilde(&p.to_string_lossy())?;
+        // the same folder twice, or through a symlink, would read every file twice
+        let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !dirs
+            .iter()
+            .any(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()) == real)
+        {
+            dirs.push(dir);
+        }
+    }
+    if dirs.is_empty() {
+        return Err(SmError::value("a root list names no folder"));
+    }
+    Ok(dirs)
+}
+
 /// `cfg["repos"]["roots"]` as the str list the plan takes.
 pub(crate) fn roots_of_val(cfg: &toml::Value) -> Result<Vec<String>, SmError> {
     cfg2_val(cfg, "repos", "roots")?;
@@ -387,9 +418,10 @@ pub fn run_import(
 // ---------------------------------------------------------------- auto-memory
 
 /// The `AutomemoryPlan` dataclass. `sources` is a set: only membership and its size are used.
+/// `roots` are the projects folders read, in config order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutomemoryPlan {
-    pub root: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub sources: HashSet<String>,
     pub items: Vec<(MemoryFile, Item)>,
     pub unreadable: Vec<String>,
@@ -414,14 +446,16 @@ fn project_repo(
     Ok((repo != "unassigned" && repo != "global").then_some(repo))
 }
 
-/// `plan_automemory(root, repo_aliases, roots)`.
+/// `plan_automemory(am_roots, repo_aliases, roots)`: the memory files of every projects folder in
+/// `am_roots`. A source is `<project folder>/<file>`, the same in each folder, so when two folders
+/// hold the same one (two Claude config dirs with one project) the first folder's file wins.
 pub fn plan_automemory(
-    root: &Path,
+    am_roots: &[PathBuf],
     repo_aliases: &Aliases,
     roots: &[String],
 ) -> Result<AutomemoryPlan, SmError> {
     let mut plan = AutomemoryPlan {
-        root: root.to_path_buf(),
+        roots: am_roots.to_vec(),
         sources: HashSet::new(),
         items: Vec::new(),
         unreadable: Vec::new(),
@@ -429,14 +463,22 @@ pub fn plan_automemory(
         yaml_errors: 0,
     };
     let mut repos: HashMap<String, Option<String>> = HashMap::new();
-    for path in discover(root)? {
+    let mut found = Vec::new();
+    for root in am_roots {
+        // a missing folder is an error, as it is for one root
+        found.extend(discover(root)?.into_iter().map(|p| (root.as_path(), p)));
+    }
+    for (root, path) in found {
         // discover gives <root>/<project>/memory/<note>.md
         let project = path.parent().and_then(Path::parent).unwrap_or(root);
-        plan.sources.insert(format!(
+        let source = format!(
             "{SOURCE_PREFIX}{}/{}",
             file_name_str(project),
             file_name_str(&path)
-        ));
+        );
+        if !plan.sources.insert(source) {
+            continue;
+        }
         // reading, parsing or converting one note raises for that note alone
         let Ok(mf) = parse_memory_file(&path) else {
             plan.unreadable.push(path.to_string_lossy().into_owned());
@@ -486,7 +528,10 @@ pub fn automemory_without_file(
         }
         let rest = char_slice(&source, Some(prefix_len), None);
         let project_dir = rest.split_once('/').map_or(rest, |(a, _)| a);
-        let exists = plan.root.join(project_dir).join("memory").is_dir();
+        let exists = plan
+            .roots
+            .iter()
+            .any(|r| r.join(project_dir).join("memory").is_dir());
         gone.push((id, source, exists));
     }
     Ok(gone)
@@ -514,15 +559,13 @@ pub fn run_automemory_import(
     home: Option<&str>,
 ) -> Result<AutomemoryResult, SmError> {
     let cfg = load_config_value(home)?;
-    let am_root = match root {
-        Some(r) => expand_tilde(r)?,
+    let am_roots = match root {
+        Some(r) => vec![expand_tilde(r)?],
         None => {
-            let raw =
-                path_of_val(cfg2_val(&cfg, "automemory", "root")?).at_key("automemory", "root")?;
-            expand_tilde(&raw.to_string_lossy())?
+            root_dirs_of_val(cfg2_val(&cfg, "automemory", "root")?).at_key("automemory", "root")?
         }
     };
-    let plan = plan_automemory(&am_root, &aliases_val(&cfg), &roots_of_val(&cfg)?)?;
+    let plan = plan_automemory(&am_roots, &aliases_val(&cfg), &roots_of_val(&cfg)?)?;
     let mut res = AutomemoryResult::default();
     let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
     if dry_run {
@@ -610,6 +653,28 @@ mod tests {
                 .python_text(),
             "TypeError: [] is not a whole number"
         );
+        let s = |v: &str| toml::Value::String(v.into());
+        assert_eq!(paths_of_val(&s("/a")).unwrap(), [PathBuf::from("/a")]);
+        assert_eq!(
+            paths_of_val(&toml::Value::Array(vec![s("/a"), s("/b")])).unwrap(),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert_eq!(
+            paths_of_val(&toml::Value::Array(vec![s("/a"), toml::Value::Integer(3)]))
+                .unwrap_err()
+                .class,
+            "TypeError"
+        );
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().to_str().unwrap();
+        let twice = toml::Value::Array(vec![s(a), s(&format!("{a}/."))]);
+        assert_eq!(root_dirs_of_val(&twice).unwrap(), [PathBuf::from(a)]);
+        assert_eq!(
+            root_dirs_of_val(&toml::Value::Array(vec![]))
+                .unwrap_err()
+                .class,
+            "ValueError"
+        );
     }
 
     /// One git repo `gh/alpha`, its project folder with one memory file `a.md` and a config
@@ -650,6 +715,61 @@ mod tests {
         )
         .unwrap();
         (tmp, home.to_str().unwrap().to_string(), mem)
+    }
+
+    /// `[automemory] root` as a list: each folder's files are read; a source two folders share
+    /// comes from the first; a file gone from one folder but kept in another is not retired.
+    #[test]
+    fn automemory_reads_every_root_in_a_list() {
+        let (tmp, home, mem) = automemory_fixture();
+        let t = tmp.path();
+        let h = home.as_str();
+        let work = t.join("work-projects/p-alpha/memory");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::copy(
+            t.join("projects/p-alpha/s1.jsonl"),
+            t.join("work-projects/p-alpha/s1.jsonl"),
+        )
+        .unwrap();
+        let note = |name: &str, body: &str| {
+            format!(
+                "---\nname: {name}\ndescription: {name}\nmetadata:\n  type: project\n  tag: decided\n  modified: 2026-10-02T01:00:00Z\n---\n{body}\n"
+            )
+        };
+        std::fs::write(work.join("a.md"), note("a", "Body A from work")).unwrap();
+        std::fs::write(work.join("w.md"), note("w", "Body W")).unwrap();
+        std::fs::write(
+            Path::new(h).join("config.toml"),
+            format!(
+                "[automemory]\nroot = [\"{}\", \"{}\"]\n[upkeep]\ntasklog_roots = []\nhandoff_dirs = []\n",
+                t.join("projects").display(),
+                t.join("work-projects").display()
+            ),
+        )
+        .unwrap();
+        let r = run_automemory_import(None, false, Some(h)).unwrap();
+        assert_eq!((am_counts(&r), r.files), ((2, 0, 0, 0), 2));
+        let conn = connect(&db_path_for(Some(h)).unwrap().to_string_lossy(), None).unwrap();
+        let body_of = |source: &str| -> String {
+            conn.query_row(
+                "SELECT body FROM items WHERE status = 'active' AND source = ?",
+                [source],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let a = body_of("automemory:p-alpha/a.md");
+        assert!(a.contains("Body A") && !a.contains("from work"), "{a}");
+        assert!(body_of("automemory:p-alpha/w.md").contains("Body W"));
+        // gone from the first folder, kept in the second: the second's copy takes over
+        std::fs::remove_file(mem.join("a.md")).unwrap();
+        let r = run_automemory_import(None, false, Some(h)).unwrap();
+        assert_eq!(am_counts(&r), (0, 1, 0, 1));
+        assert!(body_of("automemory:p-alpha/a.md").contains("Body A from work"));
+        // gone from both while the project folder stays: retired
+        std::fs::remove_file(work.join("a.md")).unwrap();
+        let r = run_automemory_import(None, false, Some(h)).unwrap();
+        assert_eq!(am_counts(&r), (0, 0, 1, 1));
     }
 
     fn am_counts(r: &AutomemoryResult) -> (i64, i64, i64, i64) {

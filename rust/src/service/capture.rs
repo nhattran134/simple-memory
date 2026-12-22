@@ -25,7 +25,7 @@ use crate::core::refs::{RefsArg, RepoRoots, item_refs, merge_refs};
 use crate::core::text::{char_slice, check_utf8, format_float, quote_str, splitlines};
 use crate::error::{AtKey, Base, SmError};
 use crate::service::import_::{
-    cfg_get_val, float_of_val, int_of_val, toml_kind, toml_py_str, toml_truthy,
+    cfg_get_val, float_of_val, int_of_val, root_dirs_of_val, toml_kind, toml_py_str, toml_truthy,
 };
 use crate::sources::agy::{self, conversation_id, dispatched_ids, scan_agy};
 use crate::sources::omp::{self, scan_omp};
@@ -1139,8 +1139,9 @@ pub fn capture_sessions_val(
     let home_path = home_dir_for(home)?;
     let home_str = home_path.to_string_lossy().into_owned();
     let cap_cfg = cfg_get_val(cfg, "capture")?;
-    let root = expand_tilde(&toml_py_str(cfg_get_val(cap_cfg, "root")?))?;
-    if !root.is_dir() {
+    // one projects folder or a list, such as one per Claude config dir
+    let claude_roots = root_dirs_of_val(cfg_get_val(cap_cfg, "root")?).at_key("capture", "root")?;
+    if let Some(root) = claude_roots.iter().find(|r| !r.is_dir()) {
         return Err(SmError::new(
             Base::Os,
             "FileNotFoundError",
@@ -1211,9 +1212,11 @@ pub fn capture_sessions_val(
         let (hex8, full) = covering_ids(&conn)?;
         let mut in_progress: HashSet<String> = HashSet::new();
         let mut transcripts: Vec<(f64, u64, PathBuf, Origin)> = Vec::new();
-        let claude = glob_pattern(&root, "*/*.jsonl")?
-            .into_iter()
-            .map(|p| (p, Origin::Claude));
+        let mut claude_logs = Vec::new();
+        for root in &claude_roots {
+            claude_logs.extend(glob_pattern(root, "*/*.jsonl")?);
+        }
+        let claude = claude_logs.into_iter().map(|p| (p, Origin::Claude));
         let agy_logs = match &agy_root {
             Some(r) => glob_pattern(r, agy::LOG_GLOB)?,
             None => Vec::new(),

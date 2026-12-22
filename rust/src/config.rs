@@ -180,11 +180,11 @@ pub const NOTES: &[(&str, &str)] = &[
     ),
     (
         "capture",
-        "Session cards for idle Claude Code sessions, agy conversations (agy_root) and OMP sessions (omp_root; \"\" turns either off) with real work and no item (Haiku). Off by default: it sends transcript excerpts to Haiku.",
+        "Session cards for idle Claude Code sessions, agy conversations (agy_root) and OMP sessions (omp_root; \"\" turns either off; root may be a list, one per Claude config dir) with real work and no item (Haiku). Off by default: it sends transcript excerpts to Haiku.",
     ),
     (
         "automemory",
-        "Import Claude Code memory files (<root>/<project>/memory/*.md).",
+        "Import Claude Code memory files (<root>/<project>/memory/*.md). root may be a list, one per Claude config dir; the first folder wins for a file two hold.",
     ),
     (
         "query",

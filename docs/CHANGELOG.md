@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `[capture] root` and `[automemory] root` take a list of folders as well as one, so sessions and memory files from several Claude config dirs (`CLAUDE_CONFIG_DIR`) are read. Every folder in the list must exist. When two folders hold the same project and memory file name, the first folder's file is stored, and a file is retired only once it is gone from all of them. A folder listed twice is read once, and an empty list is an error. A `[capture] root` that is not a string or a list now fails as a type error rather than as a missing folder.
+
 ### Changed
 
 - Schema version 4: `items_raw` is an external-content FTS5 index over `items` (`content='items'`), so the store no longer keeps a second copy of every title and body. The upgrade rebuilds the index from `items`; accented search works as before. `sm doctor` compares the `items_raw` index with `items`, and `sm doctor --rebuild-fts` rebuilds it with the FTS5 `rebuild` command.

@@ -22,7 +22,7 @@ use crate::error::{AtKey, Base, SmError};
 use crate::service::backup::auto_backups;
 use crate::service::import_::{
     CopyKey, OnePerSource, automemory_without_file, cfg_get_val, cfg_on_val, cfg2_val, path_of_val,
-    plan_automemory, roots_of_val, toml_iterate,
+    plan_automemory, root_dirs_of_val, roots_of_val, toml_iterate,
 };
 use crate::sources::automemory::SOURCE_PREFIX;
 use crate::sources::handoff::parse_handoff_file;
@@ -384,9 +384,9 @@ fn automemory_lag(conn: &Connection, cfg: &toml::Value) -> Result<Option<Automem
     if !cfg_on_val(cfg, "automemory", "enabled")? {
         return Ok(None);
     }
-    let raw = path_of_val(cfg2_val(cfg, "automemory", "root")?).at_key("automemory", "root")?;
-    let root = expand_tilde(&raw.to_string_lossy())?;
-    let plan = plan_automemory(&root, &aliases_val(cfg), &roots_of_val(cfg)?)?;
+    let am_roots =
+        root_dirs_of_val(cfg2_val(cfg, "automemory", "root")?).at_key("automemory", "root")?;
+    let plan = plan_automemory(&am_roots, &aliases_val(cfg), &roots_of_val(cfg)?)?;
     let current =
         file_items_are_current(conn, SOURCE_PREFIX, plan.items.iter().map(|(_, item)| item))?;
     let not_stored = plan
