@@ -5,6 +5,7 @@
 ### Added
 
 - `[capture] root` and `[automemory] root` take a list of folders as well as one, so sessions and memory files from several Claude config dirs (`CLAUDE_CONFIG_DIR`) are read. Every folder in the list must exist. When two folders hold the same project and memory file name, the first folder's file is stored, and a file is retired only once it is gone from all of them. A folder listed twice is read once, and an empty list is an error. A `[capture] root` that is not a string or a list now fails as a type error rather than as a missing folder.
+- GitLab tokens are redacted as `[REDACTED:gitlab_token]`: personal access tokens in both shapes (`glpat-` and 20 characters, and the longer routable one with its `.`-separated end), and the other prefixes GitLab documents, such as deploy (`gldt-`), runner (`glrt-`), CI job (`glcbt-`), OAuth (`gloas-`), feed (`glft-`) and agent (`glagent-`) tokens. Notes stored before this keep what they hold.
 
 ### Changed
 
