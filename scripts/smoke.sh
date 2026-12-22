@@ -26,7 +26,7 @@ ln -s "$bin" "$tmp/bin/simple-memory"
 export HOME="$tmp/home"
 export SIMPLE_MEMORY_HOME="$HOME/.simple-memory"
 export PATH="$tmp/bin:/usr/bin:/bin"
-unset SM_PROMPT_HOOK
+unset SM_PROMPT_HOOK ANTIGRAVITY_AGENT
 cd "$HOME/work"
 command -v claude >/dev/null && fail "claude is on PATH"
 [[ -e $HOME/.claude ]] && fail "$HOME/.claude exists"
@@ -61,8 +61,8 @@ tail -1 "$SIMPLE_MEMORY_HOME/catchup.log" | grep -q '"ok": true' || fail "catch-
 step "sm hook prompt with no claude on PATH: local keywords stand in"
 payload='{"prompt": "what did we decide about the arm64 runners for release builds", "session_id": "00000000-0000-4000-8000-000000000001", "cwd": "'"$HOME/work"'"}'
 out=$(printf '%s' "$payload" | sm hook prompt) || fail "hook exit $?"
-# a one-item store gives every word idf 0, under the local floor, so nothing is injected
-[[ -z $out ]] || fail "hook injected: $out"
+# $HOME/work is in no git repo, so the hook searches every repo; a store under 20 items has no floor
+[[ $out == *"local keywords"*"$id"* ]] || fail "hook did not inject $id: $out"
 tail -1 "$SIMPLE_MEMORY_HOME/hook.log" | grep -q '"path": "local".*"fallback": "error"' \
   || fail "hook.log has no local fallback row"
 # the hook starts a detached catch-up (no stamp): wait for its row, at most 30 s

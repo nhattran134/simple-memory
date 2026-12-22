@@ -758,6 +758,13 @@ fn common_dir_of(run: Option<(bool, String)>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+fn cwd_path(cwd: Option<&str>) -> Result<PathBuf, SmError> {
+    match cwd {
+        Some(c) => expand_tilde(c),
+        None => std::env::current_dir().map_err(|e| SmError::from_io(&e, None)),
+    }
+}
+
 /// `resolve_repo(cwd, repo_aliases, roots)`: a cwd (or its resolved path) holding a project-folder
 /// key under a root names that root's child; else the git repo's folder name; else "unassigned".
 pub fn resolve_repo<S: AsRef<str>>(
@@ -775,10 +782,7 @@ pub fn resolve_repo_until<S: AsRef<str>>(
     roots: &[S],
     deadline: Option<Instant>,
 ) -> Result<String, SmError> {
-    let raw_base = match cwd {
-        Some(c) => expand_tilde(c)?,
-        None => std::env::current_dir().map_err(|e| SmError::from_io(&e, None))?,
-    };
+    let raw_base = cwd_path(cwd)?;
     let base = resolve_path(&raw_base)?;
     let markers = roots
         .iter()
@@ -820,6 +824,19 @@ pub fn resolve_repo_until<S: AsRef<str>>(
         return Ok("unassigned".into());
     }
     Ok(repo_aliases.get(&repo_name).cloned().unwrap_or(repo_name))
+}
+
+/// The repo a search stays in, given its cwd and that cwd's `resolve_repo`; None is every repo:
+/// outside any git repo, the `global` and `unassigned` items alone would hide each note filed under
+/// a repo. Two cases keep that narrow scope: a `.git` at or above the cwd (a repo git could not
+/// read), and a shell that agy started, as agy sends what it reads to Google's models.
+pub fn search_repo(cwd: Option<&str>, resolved: String) -> Result<Option<String>, SmError> {
+    if resolved != "unassigned" || std::env::var_os("ANTIGRAVITY_AGENT").is_some() {
+        return Ok(Some(resolved));
+    }
+    let base = resolve_path(&cwd_path(cwd)?)?;
+    let in_repo = base.ancestors().any(|d| d.join(".git").exists());
+    Ok(in_repo.then_some(resolved))
 }
 
 #[cfg(test)]

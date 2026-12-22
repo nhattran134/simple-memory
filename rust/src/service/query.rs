@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::cli::query::shlex_quote;
 use crate::config::{
     aliases_val, config_sets, db_path_for, load_config_value, resolve_repo_until, roots_val,
-    scope_matchers, scopes_val,
+    scope_matchers, scopes_val, search_repo,
 };
 use crate::core::fold::fold;
 use crate::core::item::{Item, validate_date_range};
@@ -290,16 +290,12 @@ fn prepare(
     } else if all_repos {
         None
     } else {
-        Some(resolve_repo_until(
-            a.cwd,
-            &aliases_val(&cfg),
-            &roots_val(&cfg)?,
-            deadline,
-        )?)
+        let own = resolve_repo_until(a.cwd, &aliases_val(&cfg), &roots_val(&cfg)?, deadline)?;
+        search_repo(a.cwd, own)?
     };
     let filters = Filters {
+        include_all_repos: all_repos || resolved.is_none(),
         repo: resolved,
-        include_all_repos: all_repos,
         tags_filter: (!tag_list.is_empty()).then_some(tag_list),
         kinds_filter: (!kind_list.is_empty()).then_some(kind_list),
         include_history: false,

@@ -2027,7 +2027,7 @@ fn local_query_counts_only_active_items_in_the_searchs_repo_scope() {
         "fact",
         "other-repo",
     );
-    let q = |repo: &str, cwd: Option<&str>| {
+    let q = |repo: &str| {
         local_query(
             "kestrel ospreyx harrierx zzqx runner",
             4,
@@ -2035,14 +2035,14 @@ fn local_query_counts_only_active_items_in_the_searchs_repo_scope() {
             None,
             repo,
             Some(&h.path),
-            cwd,
+            None,
             None,
         )
         .unwrap()
         .0
     };
-    assert_eq!(q("", Some(&h.path)), "kestrel runner");
-    assert_eq!(q("other-repo", None), "kestrel harrierx runner");
+    assert_eq!(q("global"), "kestrel runner");
+    assert_eq!(q("other-repo"), "kestrel harrierx runner");
 }
 
 #[test]

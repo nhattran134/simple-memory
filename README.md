@@ -86,7 +86,7 @@ ln -s sm ~/.local/bin/simple-memory.new && mv -f ~/.local/bin/simple-memory.new 
 
 ## 60-second quickstart
 
-Inside any git repository, `sm` automatically scopes writes and queries to that repository (plus `global` and `unassigned` items):
+Inside any git repository, `sm` automatically scopes writes and queries to that repository (plus `global` and `unassigned` items). Outside one, queries search every repo:
 
 ```sh
 sm put --kind decision --tag decided --evidence "ADR-004" --refs ADR-004 \
@@ -114,7 +114,7 @@ next: sm show m_01M7R350TK1Z1DKWVWT4NSF8MQ m_01M7R350W6QV508RDWBHA9S45W
 sm query connection pool --since 7d
 ```
 
-`sm query` also searches `global` and `unassigned`; `sm list` and `sm export` show the current repo only (`--all` or `--repo R` widens them). `sm query --include-history` lists superseded and retired items after the active ones. Search matches whole words split at spaces and punctuation, so Chinese, Japanese or Korean text with no spaces is one word: search for the whole run, or put spaces between its words when you store it.
+`sm query` also searches `global` and `unassigned`, and outside a git repo it searches every repo (in a shell that agy started only `global` and `unassigned`; `--all` widens it); `sm list` and `sm export` show the current repo only (`--all` or `--repo R` widens them). `sm query --include-history` lists superseded and retired items after the active ones. Search matches whole words split at spaces and punctuation, so Chinese, Japanese or Korean text with no spaces is one word: search for the whole run, or put spaces between its words when you store it.
 
 Open full body and provenance with `sm show` (or `sm show --format json`), update metadata or text append-only with `sm amend`, retire obsolete items with `sm retire`, or replace outdated facts with `--supersedes` (`sm supersede OLD NEW`):
 
@@ -166,7 +166,7 @@ Example output of `sm hooks print claude-code` (a binary path that holds a space
 1. Skips slash commands (an `agy --mode plan` prompt, sent as `/plan <prompt>`, is read as the prompt), machine-wrapped notifications, and prompts under 3 words.
 2. Uses `claude -p` (Haiku, with hooks, tools, and MCP servers off) to turn the prompt into keywords or `NONE`. For offline IDF local-keyword search with zero model calls, set `model = "none"` under the `[prompt_hook]` header that `sm init` already wrote; a second `[prompt_hook]` header breaks every command.
 3. Falls back to local-keyword search on missing `claude`, error, or timeout (with a 10-minute cooldown after two consecutive failures that clears automatically when `claude_bin`, `model`, or `timeout` changes), skipping built-in English stopwords plus `[prompt_hook] extra_stopwords`.
-4. Injects at most 4 short lines carrying repo, kind, evidence tag, date, compact refs, and title (including `--in <scopes>` in the follow-up hint when project scopes match), and tracks shown IDs per session (per compaction epoch in Claude Code, per `conversationId` in `agy`). When the prompt or rewritten query names a configured `[prompt_hook.projects]` code mapped in `[scopes]`, those scope matchers union additively with the current repo and apply automatic `scope:<path>` bias (`+0.3` via `BIAS_BOOST`) on both the Haiku and local paths so cross-repo project notes surface without dropping local matches (opt out of automatic scope bias with `default_bias = ["relevance"]` under `[query]`). On scopes with at least 20 active items, the Haiku path drops low-information hits whose matched-term IDF sum falls below `[prompt_hook] min_idf` (default `3.0`; `0.0` disables via `run_query`; exact ref hits bypass; dropped IDs log under `floor_dropped`). The local fallback applies `[prompt_hook] local_min_idf` (`0.0` disables) as its local IDF floor on the same scopes (left out, it is `8.0` scaled down to `2 × ln(items in scope)` until that reaches `8.0`; a value you set is used as set), so both floors start at 20 active items. Disable per invocation with `SM_PROMPT_HOOK=0`.
+4. Searches the current repo plus `global` and `unassigned`; outside a git repo, every repo, except for agy, which stays on `global` and `unassigned` there (plus the scopes of a project code the prompt names). Injects at most 4 short lines carrying repo, kind, evidence tag, date, compact refs, and title (including `--in <scopes>` in the follow-up hint when project scopes match), and tracks shown IDs per session (per compaction epoch in Claude Code, per `conversationId` in `agy`). When the prompt or rewritten query names a configured `[prompt_hook.projects]` code mapped in `[scopes]`, those scope matchers union additively with the current repo and apply automatic `scope:<path>` bias (`+0.3` via `BIAS_BOOST`) on both the Haiku and local paths so cross-repo project notes surface without dropping local matches (opt out of automatic scope bias with `default_bias = ["relevance"]` under `[query]`). On scopes with at least 20 active items, the Haiku path drops low-information hits whose matched-term IDF sum falls below `[prompt_hook] min_idf` (default `3.0`; `0.0` disables via `run_query`; exact ref hits bypass; dropped IDs log under `floor_dropped`). The local fallback applies `[prompt_hook] local_min_idf` (`0.0` disables) as its local IDF floor on the same scopes (left out, it is `8.0` scaled down to `2 × ln(items in scope)` until that reaches `8.0`; a value you set is used as set), so both floors start at 20 active items. Disable per invocation with `SM_PROMPT_HOOK=0`.
 
 ### MCP server (`sm mcp`)
 
@@ -182,6 +182,8 @@ Speaks JSON-RPC 2.0 over stdio (`MCP 2026-07-28` stateless metadata and `2024-11
 | `memory_amend` | `id`; optional `text`, `title`, `kind`, `tag`, `evidence`, `repo`, `add_refs`, `remove_refs`, `refs`, `add_tags`, `remove_tags`, `tags`, `as_of` | Append-only update (creates a new item and supersedes `id`) |
 | `memory_retire` | `id`; optional `reason` | Soft-retire an active item with no replacement |
 | `memory_supersede` | `old_id`, `new_id` | Retire `old_id` in favor of `new_id` |
+
+Outside a git repo `memory_query` searches every repo. In an agy MCP entry, set `ANTIGRAVITY_AGENT=1` under `env` to keep it on `global` and `unassigned`, as agy's hook is.
 
 ## Ontology and retrieval gate
 

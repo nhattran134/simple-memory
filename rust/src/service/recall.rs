@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::clock;
 use crate::config::{
     aliases_val, db_path_for, home_dir_for, load_config_value, resolve_repo_until, roots_val,
-    scope_matchers, scopes_val,
+    scope_matchers, scopes_val, search_repo,
 };
 use crate::core::fold::{fold, has_accents};
 use crate::core::item::Item;
@@ -1578,6 +1578,7 @@ fn haiku_search_and_floor(
     fetch_limit: i64,
     matched_scopes: &[String],
     store: &HookStore,
+    repo: &str,
     cwd: &str,
     deadline: Instant,
     min_idf: f64,
@@ -1592,14 +1593,20 @@ fn haiku_search_and_floor(
         Some(scope_matchers(&scopes_val(cfg)?, matched_scopes)?)
     };
     let scope_biases = resolve_scope_biases(cfg, &bias_list, matched_scopes)?;
-    let resolved = resolve_repo_until(
-        Some(cwd),
-        &aliases_val(cfg),
-        &roots_val(cfg)?,
-        Some(deadline),
-    )?;
+    let resolved = if repo.is_empty() {
+        let own = resolve_repo_until(
+            Some(cwd),
+            &aliases_val(cfg),
+            &roots_val(cfg)?,
+            Some(deadline),
+        )?;
+        search_repo(Some(cwd), own)?
+    } else {
+        Some(repo.to_string())
+    };
     let f = Filters {
-        repo: Some(resolved),
+        include_all_repos: resolved.is_none(),
+        repo: resolved,
         extra_scope,
         ..Default::default()
     };
@@ -1945,6 +1952,18 @@ pub fn run_prompt_hook_json(
         }
     };
 
+    // agy names its repo, "unassigned" included, so its recall never widens to every repo as a
+    // search with no repo named does outside git (`search_repo`)
+    let named_repo = || match harness {
+        Harness::Agy => resolve_repo_until(
+            Some(&cwd),
+            &aliases_val(&cfg),
+            &roots_val(&cfg)?,
+            Some(deadline),
+        ),
+        _ => Ok(String::new()),
+    };
+
     let local = |row: &mut Row,
                  notices: &[String],
                  cause: &str,
@@ -1955,17 +1974,19 @@ pub fn run_prompt_hook_json(
             row.insert("scopes".into(), json!(matched_scopes));
         }
         let db_started = Instant::now();
-        let found = local_query_on(
-            store.get(),
-            &prompt,
-            limit,
-            skipped(),
-            Some(&projects),
-            "",
-            home,
-            Some(&cwd),
-            Some(deadline),
-        );
+        let found = named_repo().and_then(|repo| {
+            local_query_on(
+                store.get(),
+                &prompt,
+                limit,
+                skipped(),
+                Some(&projects),
+                &repo,
+                home,
+                Some(&cwd),
+                Some(deadline),
+            )
+        });
         let db_ms = db_started.elapsed().as_millis() as i64;
         match found {
             Err(e) => {
@@ -2120,32 +2141,36 @@ pub fn run_prompt_hook_json(
     }
     let db_started = Instant::now();
     let fetch_limit = (limit + skipped()).min(MAX_QUERY_LIMIT);
-    let fetched = if min_idf == 0.0 {
-        let a = QueryArgs {
-            limit: fetch_limit,
-            extra_scopes: if matched_scopes.is_empty() {
-                StrList::None
-            } else {
-                StrList::List(&matched_scopes)
-            },
-            home,
-            cwd: Some(&cwd),
-            store: store.get(),
-            ..Default::default()
-        };
-        run_query(&query, &a, Some(deadline)).map(|items| (items, Vec::new()))
-    } else {
-        haiku_search_and_floor(
-            &cfg,
-            &query,
-            fetch_limit,
-            &matched_scopes,
-            &store,
-            &cwd,
-            deadline,
-            min_idf,
-        )
-    };
+    let fetched = named_repo().and_then(|repo| {
+        if min_idf == 0.0 {
+            let a = QueryArgs {
+                limit: fetch_limit,
+                repo: &repo,
+                extra_scopes: if matched_scopes.is_empty() {
+                    StrList::None
+                } else {
+                    StrList::List(&matched_scopes)
+                },
+                home,
+                cwd: Some(&cwd),
+                store: store.get(),
+                ..Default::default()
+            };
+            run_query(&query, &a, Some(deadline)).map(|items| (items, Vec::new()))
+        } else {
+            haiku_search_and_floor(
+                &cfg,
+                &query,
+                fetch_limit,
+                &matched_scopes,
+                &store,
+                &repo,
+                &cwd,
+                deadline,
+                min_idf,
+            )
+        }
+    });
     let db_ms = db_started.elapsed().as_millis() as i64;
     let (fetched, floor_dropped) = match fetched {
         Ok(f) => f,
