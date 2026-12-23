@@ -9,11 +9,14 @@
 
 ### Changed
 
+- In Claude Code, the prompt hook sends a prompt of 20 words or fewer to the model with the exchange before it: up to 500 characters of the owner's last prompt and 1,200 of the agent's reply, redacted before the cut. A prompt that names no topic, such as `turn it on again`, then gets a query about the thing it means. `hook.log` marks such a run with `"exchange": true`. Longer prompts, a session's first prompt, agy and Hermes work as before.
 - Outside a git repo, `sm query`, MCP `memory_query` and the prompt hook search every repo. They searched only `global` and `unassigned` items there, so a note filed under a repo never came up in a scratch folder. agy keeps the narrow scope: its hook, and `sm query` in a shell it started (`ANTIGRAVITY_AGENT`).
 - Schema version 4: `items_raw` is an external-content FTS5 index over `items` (`content='items'`), so the store no longer keeps a second copy of every title and body. The upgrade rebuilds the index from `items`; accented search works as before. `sm doctor` compares the `items_raw` index with `items`, and `sm doctor --rebuild-fts` rebuilds it with the FTS5 `rebuild` command.
 
 ### Fixed
 
+- The `sm query` command the prompt hook suggests quotes a query that holds shell syntax, such as `$(...)` or a backtick, as the hints of `sm query` do. The model writes that query, so text it read could reach the command.
+- The prompt hook no longer reads a transcript path that is a pipe or a device, which could hang it.
 - The CI dead-code scan passes again: `local_query`, which only tests call, builds only for tests.
 
 ## 0.10.0

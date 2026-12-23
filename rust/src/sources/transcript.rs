@@ -256,6 +256,46 @@ fn owner_prompt_text(row: &Map<String, Value>) -> Result<String, SmError> {
     Ok(kept.join("\n"))
 }
 
+/// The owner's last prompt before `prompt` and the agent's last text reply, whole and unredacted,
+/// from the end of a transcript; "" for one that is not there. The harness may have written
+/// `prompt` itself already, so a row with that text after the last reply is passed over, and so are
+/// the interrupt notes and `<synthetic>` replies (an API error, a usage limit) it writes. A row
+/// that does not parse is skipped: recall works without it.
+pub(crate) fn last_exchange(tail: &str, prompt: &str) -> (String, String) {
+    let (mut asked, mut reply) = (String::new(), String::new());
+    for line in tail.rsplit('\n') {
+        if !asked.is_empty() && !reply.is_empty() {
+            break;
+        }
+        let Ok(Value::Object(row)) = loads_lenient(line) else {
+            continue;
+        };
+        if row.get("isSidechain").is_some_and(json_truthy) {
+            continue;
+        }
+        if reply.is_empty() && is_str(row.get("type"), "assistant") {
+            let message = row.get("message");
+            if message.is_some_and(|m| is_str(m.get("model"), "<synthetic>")) {
+                continue;
+            }
+            reply = or_empty_get(message, "content")
+                .and_then(texts)
+                .unwrap_or_default()
+                .join("\n")
+                .trim()
+                .to_string();
+        } else if asked.is_empty() {
+            asked = owner_prompt_text(&row).unwrap_or_default();
+            if (asked == prompt && reply.is_empty())
+                || asked.starts_with("[Request interrupted by user")
+            {
+                asked.clear();
+            }
+        }
+    }
+    (asked, reply)
+}
+
 fn result_text(block: &Map<String, Value>) -> Result<String, SmError> {
     let content = block.get("content");
     if let Some(Value::String(s)) = content {
@@ -879,6 +919,7 @@ pub fn lanes_put_until(path: &Path) -> Result<Option<f64>, SmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1143,6 +1184,61 @@ mod tests {
                 continued: false,
             }
         );
+    }
+
+    #[test]
+    fn last_exchange_is_the_prompt_and_text_reply_before_this_prompt() {
+        let user = |t: &str| json!({"type": "user", "message": {"content": t}});
+        let agent = |b: Value| json!({"type": "assistant", "message": {"content": [b]}});
+        let flagged = |mut row: Value, flag: &str| {
+            row[flag] = json!(true);
+            row
+        };
+        let rows = [
+            user("Old one"),
+            agent(json!({"type": "text", "text": "Old reply"})),
+            user("Is the box up?"),
+            agent(json!({"type": "text", "text": "Checking."})),
+            agent(json!({"type": "text", "text": "The box\u{2028}is off.\nTurn it on?"})),
+            // none of these is the owner's prompt or the agent's text
+            agent(json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}})),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}}),
+            flagged(user("side"), "isSidechain"),
+            flagged(
+                agent(json!({"type": "text", "text": "side"})),
+                "isSidechain",
+            ),
+            flagged(user("meta"), "isMeta"),
+            flagged(user("summary"), "isCompactSummary"),
+            user("<task-notification>done</task-notification>"),
+            json!({"type": "assistant", "message": 7}),
+            json!({"type": "user", "message": {"content": 7}}),
+            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}}),
+            user("[Request interrupted by user for tool use]"),
+        ];
+        let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+        // a tail that starts inside a row, and a blank last line
+        let tail = format!("cut off\"}}}}\n{}\n", lines.join("\n"));
+        let want = |asked: &str, reply: &str| (asked.to_string(), reply.to_string());
+        let reply = "The box\u{2028}is off.\nTurn it on?";
+        assert_eq!(
+            last_exchange(&tail, "Turn it on"),
+            want("Is the box up?", reply)
+        );
+        // the harness wrote this prompt's own row before the hook ran
+        let written = format!("{tail}{}\n", user("Turn it on"));
+        assert_eq!(
+            last_exchange(&written, "Turn it on"),
+            want("Is the box up?", reply)
+        );
+        // the same prompt sent twice: the first one is the exchange's
+        let again = format!("{tail}{}\n", user("Is the box up?"));
+        assert_eq!(
+            last_exchange(&again, "Is the box up?"),
+            want("Is the box up?", reply)
+        );
+        assert_eq!(last_exchange(&lines[0], "Turn it on"), want("Old one", ""));
+        assert_eq!(last_exchange("", "Turn it on"), want("", ""));
     }
 
     #[test]
