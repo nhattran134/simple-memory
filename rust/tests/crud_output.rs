@@ -440,3 +440,27 @@ fn list_text_keeps_the_fixed_budget_for_a_page_of_twenty() {
     let lens: Vec<usize> = snippets(&out).iter().map(|s| s.chars().count()).collect();
     assert_eq!(lens, [80; 20]);
 }
+
+#[test]
+fn put_names_a_similar_older_note_on_stderr_only() {
+    let (_d, home) = home_with("");
+    let put = |text: &str| {
+        let (code, out, err) = sm(&home, &["put", "--repo", "anvil", "--tag", "decided", text]);
+        assert_eq!(code, 0, "{err}");
+        (out.trim().to_string(), err)
+    };
+    let (old, err) = put("Walrus deploys run on Tuesday");
+    assert_eq!(err, "");
+    let text = "Walrus deploys run on Tuesday and Friday";
+    let (new, err) = put(text);
+    assert!(
+        err.starts_with(&format!("similar older note {old} (")) && err.lines().count() == 1,
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!("run: sm supersede {old} {new}\n")),
+        "{err}"
+    );
+    // the same text again stores nothing, so there is nothing to compare
+    assert_eq!(put(text), (new, String::new()));
+}

@@ -19,7 +19,7 @@ use crate::core::text::quote_str;
 use crate::error::{Base, SmError};
 use crate::service::amend::run_amend;
 use crate::service::list::{DEFAULT_LIST_LIMIT, ListArgs, list_json, run_list};
-use crate::service::put::{PutArgs, run_put};
+use crate::service::put::{PutArgs, run_put, similar_hint};
 use crate::service::query::{QueryArgs, StrList, lookup_json, run_lookup};
 use crate::service::related::{DEFAULT_RELATED_LIMIT, related_json, run_related};
 use crate::service::retire::run_retire;
@@ -509,8 +509,12 @@ impl Server {
         let (item_id, created) = run_put(str_arg(a, "text"), &p)?;
         let mut reply = json!({"id": item_id, "created": created});
         // only when there is one, so a plain put keeps its two-field reply
-        if let Some(w) = instruction_warning(&item_id, str_arg(a, "text")) {
-            reply["warnings"] = json!([w]);
+        let mut warnings = Vec::from_iter(instruction_warning(&item_id, str_arg(a, "text")));
+        if created {
+            warnings.extend(similar_hint(&item_id, self.home.as_deref()));
+        }
+        if !warnings.is_empty() {
+            reply["warnings"] = json!(warnings);
         }
         Ok((reply, false))
     }

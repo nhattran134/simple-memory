@@ -97,7 +97,7 @@ fn normalize_title_and_near_duplicate_rules() {
 }
 
 #[test]
-fn a_near_duplicate_put_prints_no_overlap_line_and_an_exact_one_dedupes() {
+fn a_near_duplicate_put_names_one_older_note_and_an_exact_one_dedupes() {
     let (_d, tmp) = tmpdir();
     let home = tmp.join("home");
     let t = now();
@@ -156,8 +156,9 @@ fn a_near_duplicate_put_prints_no_overlap_line_and_an_exact_one_dedupes() {
         .unwrap();
     }
 
-    // new item: alpha beta gamma delta epsilon theta -> 5 of 6 words in m_fact_recent (83%),
-    // 4 of 6 in m_task_recent (67%); the overlap warning was removed in 0.7.0, so stderr is empty
+    // new item: alpha beta gamma delta epsilon theta -> only the closest one is named: m_task_old
+    // holds 5 of the 6 words and no other; m_fact_recent adds one, m_task_recent holds 4, and the
+    // equal ones of another repo and the superseded one do not count
     let args = [
         "put",
         "--repo",
@@ -173,7 +174,10 @@ fn a_near_duplicate_put_prints_no_overlap_line_and_an_exact_one_dedupes() {
         get_item(&db(&home), &new_id).unwrap().unwrap().body,
         "alpha beta gamma delta epsilon theta"
     );
-    assert_eq!(err, "");
+    assert!(
+        err.starts_with("similar older note m_task_old (") && err.lines().count() == 1,
+        "{err}"
+    );
     // the same text again dedupes to the stored item: no new item, no warning
     let (code, out, err) = sm(&home, &args);
     assert_eq!((code, out.trim(), err.as_str()), (0, new_id.as_str(), ""));

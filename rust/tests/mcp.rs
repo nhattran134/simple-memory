@@ -902,7 +902,7 @@ fn default_repo_maps_a_project_key_cwd_and_a_marker_folder_by_git() {
 }
 
 #[test]
-fn a_near_duplicate_put_returns_no_overlaps_field() {
+fn a_near_duplicate_put_warns_with_the_older_note() {
     let fx = Fx::new();
     let repo = fx.repo_dir();
     let (out, _) = fx.conv(
@@ -910,13 +910,24 @@ fn a_near_duplicate_put_returns_no_overlaps_field() {
             init(),
             call(1, "memory_put", json!({"text": "Rotated the B cache keys on node one", "kind": "task", "tag": "decided"})),
             call(2, "memory_put", json!({"text": "Rotated the B cache keys on node one today", "tag": "decided"})),
+            call(3, "memory_put", json!({"text": "Rotated the B cache keys on node one today", "tag": "decided"})),
         ],
         &repo,
     );
     let (task, fact) = (payload(&out[1]), payload(&out[2]));
     assert_ne!(task["id"], fact["id"]);
-    // the overlap warning was removed in 0.7.0: the reply holds only the id and created
-    assert_eq!(fact, json!({"id": fact["id"].clone(), "created": true}));
+    let (old, new) = (task["id"].as_str().unwrap(), fact["id"].as_str().unwrap());
+    assert!(task.get("warnings").is_none(), "{task}");
+    let warnings = fact["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let w = warnings[0].as_str().unwrap();
+    assert!(w.starts_with(&format!("similar older note {old} (")), "{w}");
+    assert!(
+        w.ends_with(&format!("run: sm supersede {old} {new}")),
+        "{w}"
+    );
+    // the same text again stores nothing, so there is nothing to compare
+    assert_eq!(payload(&out[3]), json!({"id": new, "created": false}));
 }
 
 #[test]

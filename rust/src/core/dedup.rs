@@ -11,6 +11,10 @@ use crate::core::text::is_word;
 pub const COSINE_THRESHOLD: f64 = 0.8;
 pub const VETO_DF: usize = 10;
 pub const MIN_SHARED_TOKENS: usize = 2;
+/// The score from which `similar_hint` names an older note. Replayed over one store's 293 saves it
+/// named 33 of the 39 notes that were replaced by hand; of its 58 other hints 5 were wrong.
+/// Unrelated notes stay under it in a store of a few items too.
+pub const SIMILAR_THRESHOLD: f64 = 0.3;
 
 /// `normalize_title(title)`: folded, punctuation and `_` to spaces (`[^\w\s]|_`), spaces collapsed.
 pub fn normalize_title(title: Option<&str>) -> String {

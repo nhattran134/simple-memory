@@ -4,6 +4,7 @@
 
 ### Added
 
+- `sm put` names an older note that the new one likely repeats or replaces, with the `sm supersede` command to run if the new note covers all of it: on stderr, and in `warnings` of MCP `memory_put`. It names one note at most and replaces nothing by itself. This is not the overlap warning 0.7.0 removed, which counted shared words, common ones included: replayed over the 293 saves of one store, that rule named 15 of the 39 notes that were later replaced by hand, and this one 33.
 - `[capture] root` and `[automemory] root` take a list of folders as well as one, so sessions and memory files from several Claude config dirs (`CLAUDE_CONFIG_DIR`) are read. Every folder in the list must exist. When two folders hold the same project and memory file name, the first folder's file is stored, and a file is retired only once it is gone from all of them. A folder listed twice is read once, and an empty list is an error. A `[capture] root` that is not a string or a list now fails as a type error rather than as a missing folder.
 - GitLab tokens are redacted as `[REDACTED:gitlab_token]`: personal access tokens in both shapes (`glpat-` and 20 characters, and the longer routable one with its `.`-separated end), and the other prefixes GitLab documents, such as deploy (`gldt-`), runner (`glrt-`), CI job (`glcbt-`), OAuth (`gloas-`), feed (`glft-`) and agent (`glagent-`) tokens. Notes stored before this keep what they hold.
 

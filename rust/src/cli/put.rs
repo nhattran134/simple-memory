@@ -7,7 +7,7 @@ use crate::cli::args::{comma_arg, str_arg, str_list_arg};
 use crate::core::injection::instruction_warning;
 use crate::core::refs::RefsArg;
 use crate::error::SmError;
-use crate::service::put::{PutArgs, run_put};
+use crate::service::put::{PutArgs, run_put, similar_hint};
 
 const STDIN_HINT: &str =
     "sm put does not read stdin: give the text as an argument, as in sm put --tag <tag> \"<text>\"";
@@ -27,7 +27,7 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let refs = comma_arg(m, "refs");
     let tags = comma_arg(m, "tags");
     let supersedes = comma_arg(m, "supersedes");
-    let (item_id, _) = run_put(
+    let (item_id, created) = run_put(
         body,
         &PutArgs {
             tag: str_arg(m, "tag"),
@@ -48,6 +48,9 @@ pub fn run(m: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
     let text = format!("{}\n{body}", str_arg(m, "title"));
     if let Some(w) = instruction_warning(&item_id, &text) {
         out.eprint(&w)?;
+    }
+    if created && let Some(h) = similar_hint(&item_id, None) {
+        out.eprint(&h)?;
     }
     Ok(0)
 }
