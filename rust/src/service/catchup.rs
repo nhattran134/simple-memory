@@ -407,25 +407,39 @@ fn prune(
     Ok(counts(&[("deleted", deleted)]))
 }
 
+fn join(
+    home: &Path,
+    cfg: &toml::Value,
+    dry_run: bool,
+    _: &mut Option<Gone>,
+) -> Result<Counts, SmError> {
+    if !cfg_on_val(cfg, "join", "enabled")? {
+        return Ok(counts(&[("skipped", 1)]));
+    }
+    crate::service::join::run(home, cfg, dry_run)
+}
+
 type Part = fn(&Path, &toml::Value, bool, &mut Option<Gone>) -> Result<Counts, SmError>;
 
 /// F1 registry. The backup runs first, so a part that writes has a copy from before it.
-pub const PARTS: [(&str, Part); 7] = [
+pub const PARTS: [(&str, Part); 8] = [
     ("backup", backup),
     ("automemory", automemory),
     ("imports", imports),
     ("retire_missing", retire_missing),
     ("upkeep", upkeep),
     ("sessions", sessions),
+    ("join", join),
     ("prune", prune),
 ];
 /// Parts that write memory.db: skipped when the backup fails, so no write runs without a copy.
-pub const WRITES_DB: [&str; 5] = [
+pub const WRITES_DB: [&str; 6] = [
     "automemory",
     "imports",
     "retire_missing",
     "upkeep",
     "sessions",
+    "join",
 ];
 pub const SKIPPED_NO_BACKUP: &str = "skipped: backup failed";
 

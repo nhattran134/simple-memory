@@ -8,7 +8,7 @@
 |---|---|---|
 | Write path | Single transaction via `sm put`, `sm amend`, `sm retire`, or batch importers (`tasklog`, `handoff`, `automemory`, `capture`), redacting secrets before SQLite write | Agents must supply an evidence `--tag` (and `--evidence` for `executed` / `verified`); `sm amend` is append-only (new ULID + supersede in one transaction) |
 | Retrieval | Exact ref match > word-boundary phrase > accented hit > BM25 scaled by (bias + recency), active-first under `--include-history`, match-centered snippets (`rust/src/core/rank.rs` `match_snippet`), absolute or relative `--since`/`--until` (`sm_epoch`), `--source` prefix ranges (`items_source`), and newest-first `sm list` | No vector index and no synonym expansion: a query finds the words it holds |
-| Maintenance | Detached one-pass `sm import catch-up` launched by `sm hook prompt` every `[catch_up] interval_minutes` (default `10`), plus explicit `sm doctor` / `sm upkeep` | Near-duplicate prose stays until `sm supersede`, `sm retire`, or `sm upkeep --report` review; `sm put` returns the existing ID for an exact duplicate body, and names the one older note that scores at least `SIMILAR_THRESHOLD = 0.3` against the new one (`similar_hint` in `rust/src/service/put.rs`: mean of the title's and the whole text's IDF-weighted word cosine, over active notes of the repo, `global` and `unassigned`, without session cards and file-synced items; text without spaces between words, such as Chinese, counts as one word and gets no hint) |
+| Maintenance | Detached one-pass `sm import catch-up` launched by `sm hook prompt` every `[catch_up] interval_minutes` (default `10`), plus explicit `sm doctor` / `sm upkeep` | Near-duplicate prose stays until `sm supersede`, `sm retire`, `sm upkeep --report` review, or the opt-in `join` part (`rust/src/service/join.rs`), which keeps both texts in one note, so a wrong join hides a title and loses no text; `sm put` returns the existing ID for an exact duplicate body, and names the one older note that scores at least `SIMILAR_THRESHOLD = 0.3` against the new one (`similar_hint` in `rust/src/service/put.rs`: mean of the title's and the whole text's IDF-weighted word cosine, over active notes of the repo, `global` and `unassigned`, without session cards, live items and file-synced items; text without spaces between words, such as Chinese, counts as one word and gets no hint) |
 
 ## Storage and dual FTS5 indexes
 
@@ -57,7 +57,7 @@ Retrieval operates over a two-layer ontology: SQLite `items` columns (`kind`, ev
 (active, ref_hits, phrase_hit, accent_hit, score, as_of_epoch, id)
 ```
 
-where `active = u8::from(item.status == "active")` keeps active items ahead of superseded and retired rows when `--include-history` is enabled (with no change on default active-only queries), normalized BM25 uses column weights `refs = 10.0`, `title = 5.0`, `tags = 3.0`, `body = 1.0`, and:
+where `active = u8::from(item.status == "active")` keeps active items ahead of superseded and retired rows when `--include-history` is enabled (with no change on default active-only queries), normalized BM25 uses column weights `refs = 10.0`, `title = 5.0`, `tags = 3.0`, `body = 1.0` (a note joined by the `join` part takes the best BM25 of its own row and of the replaced notes it holds, `OWN_OR_JOINED` in `rust/src/store/search.rs`), and:
 
 ```text
 score = bm25_scaled * (1 + recency_boost + 0.3 * matched_bias_count + accent_boost) * legacy_factor * unassigned_factor + current_repo_boost

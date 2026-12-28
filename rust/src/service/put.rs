@@ -9,6 +9,7 @@ use crate::core::refs::{RefsArg, item_refs, split_refs};
 use crate::core::tags::{validate_kind, validate_tag};
 use crate::core::text::{char_slice, collapse_ws, splitlines};
 use crate::error::SmError;
+use crate::service::capture::LIVE_PREFIX;
 use crate::sources::automemory::SOURCE_PREFIX;
 use crate::store::connect::connect;
 use crate::store::items::{content_hash_checked, dedupe_slot, put_item};
@@ -115,10 +116,8 @@ pub fn run_put(body: &str, a: &PutArgs) -> Result<(String, bool), SmError> {
 const HINT_TITLE_CHARS: isize = 100;
 
 /// The hint for a note just stored: the active note of its repo, `global` or `unassigned` that it
-/// most likely repeats or replaces, if one is close enough. The score is the mean of the title's
-/// and the whole text's word cosine, each word weighed by how few active notes hold it. Session
-/// cards and notes an importer keeps in step with a file are left out. The note is stored by now,
-/// so a failed look-up says so and fails nothing.
+/// most likely repeats or replaces, if one is close enough. The note is stored by now, so a failed
+/// look-up says so and fails nothing.
 pub fn similar_hint(id: &str, home: Option<&str>) -> Option<String> {
     find_similar(id, home).unwrap_or_else(|e| {
         Some(format!(
@@ -130,44 +129,16 @@ pub fn similar_hint(id: &str, home: Option<&str>) -> Option<String> {
 
 fn find_similar(id: &str, home: Option<&str>) -> Result<Option<String>, SmError> {
     let conn = connect(&db_path_for(home)?.to_string_lossy(), None)?;
-    // shortcut: reads every active note on each put, about 60 ms at 900 notes and 0.6 s at 10,000;
-    // keep the word counts in the store when that hurts
     let notes = export_items(&conn, None, false)?;
-    let words = |s: &str| -> BTreeSet<String> {
-        normalize_title(Some(s))
-            .split_whitespace()
-            .map(String::from)
-            .collect()
-    };
-    let titles: Vec<_> = notes.iter().map(|n| words(&n.title)).collect();
-    let texts: Vec<_> = notes
-        .iter()
-        .map(|n| words(&format!("{} {}", n.title, n.body)))
-        .collect();
     let Some(new) = notes.iter().position(|n| n.id == id) else {
         return Ok(None);
     };
     let new_time = parse_as_of_epoch(Some(&notes[new].as_of))?;
-    let title_score = scorer(&titles, new);
-    let text_score = scorer(&texts, new);
-    let mut best: Option<(f64, &Item)> = None;
-    for (i, n) in notes.iter().enumerate() {
+    let old = most_similar(&notes, new, |n| {
         let in_scope = n.repo == notes[new].repo || n.repo == "global" || n.repo == "unassigned";
-        if i == new
-            || !in_scope
-            || n.source.starts_with("session:")
-            || n.source.starts_with(SOURCE_PREFIX)
-            || !dedupe_slot(&n.source).is_empty()
-            || parse_as_of_epoch(Some(&n.as_of))? > new_time
-        {
-            continue;
-        }
-        let score = (title_score(i) + text_score(i)) / 2.0;
-        if score >= SIMILAR_THRESHOLD && best.is_none_or(|(s, _)| score > s) {
-            best = Some((score, n));
-        }
-    }
-    Ok(best.map(|(_, old)| {
+        Ok(in_scope && is_own_note(n) && parse_as_of_epoch(Some(&n.as_of))? <= new_time)
+    })?;
+    Ok(old.map(|old| {
         let title = collapse_ws(&old.title);
         // the prompt hook marks such a note the same way
         let mark = match instruction_phrase(&format!("{}\n{}", old.title, old.body)) {
@@ -183,6 +154,51 @@ fn find_similar(id: &str, home: Option<&str>) -> Result<Option<String>, SmError>
             old.id,
         )
     }))
+}
+
+/// Whether someone wrote the note: not a session card, a live item, or a note an importer keeps in
+/// step with a file.
+pub fn is_own_note(n: &Item) -> bool {
+    !n.source.starts_with("session:")
+        && !n.source.starts_with(LIVE_PREFIX)
+        && !n.source.starts_with(SOURCE_PREFIX)
+        && dedupe_slot(&n.source).is_empty()
+}
+
+/// The note of `notes`, among those `allowed`, that is most like note `new`, if one scores
+/// `SIMILAR_THRESHOLD`. The score is the mean of the title's and the whole text's word cosine, each
+/// word weighed by how few active notes hold it.
+pub fn most_similar(
+    notes: &[Item],
+    new: usize,
+    allowed: impl Fn(&Item) -> Result<bool, SmError>,
+) -> Result<Option<&Item>, SmError> {
+    // shortcut: reads every active note on each call, about 60 ms at 900 notes and 0.6 s at 10,000;
+    // keep the word counts in the store when that hurts
+    let words = |s: &str| -> BTreeSet<String> {
+        normalize_title(Some(s))
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    };
+    let titles: Vec<_> = notes.iter().map(|n| words(&n.title)).collect();
+    let texts: Vec<_> = notes
+        .iter()
+        .map(|n| words(&format!("{} {}", n.title, n.body)))
+        .collect();
+    let title_score = scorer(&titles, new);
+    let text_score = scorer(&texts, new);
+    let mut best: Option<(f64, &Item)> = None;
+    for (i, n) in notes.iter().enumerate() {
+        if i == new || !allowed(n)? {
+            continue;
+        }
+        let score = (title_score(i) + text_score(i)) / 2.0;
+        if score >= SIMILAR_THRESHOLD && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, n));
+        }
+    }
+    Ok(best.map(|(_, old)| old))
 }
 
 /// Scores note `i` of `docs` against note `new`.
@@ -387,6 +403,7 @@ mod tests {
         // a session card and a file an importer keeps in step are not the agent's to replace
         for source in [
             "session:0a1b",
+            "live:0a1b",
             "automemory:p/a.md",
             "task:x",
             "handoff:x",

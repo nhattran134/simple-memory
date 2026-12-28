@@ -234,7 +234,16 @@ fn sql_err(e: rusqlite::Error) -> SmError {
     SmError::sqlite(&e)
 }
 
-/// `_capped_scores`: rowid -> bm25 of the best `limit` rows by score.
+/// The notes `i` an FTS row of note `o` counts for: `o` itself, and the joined note that holds its
+/// whole text (`service/join.rs`). A joined note is longer and has one title, so by its own row
+/// alone it would rank below the two notes it stands for. The index is named because SQLite would
+/// else read every active note for each row.
+const OWN_OR_JOINED: &str = "JOIN items i INDEXED BY sqlite_autoindex_items_1 ON i.id = o.id \
+     OR (o.superseded_by IS NOT NULL AND i.id IN (WITH RECURSIVE up(id) AS (VALUES(o.superseded_by) \
+     UNION SELECT n.superseded_by FROM up JOIN items n ON n.id = up.id) SELECT id FROM up) \
+     AND instr(i.tags, o.id) > 0 AND instr(i.body, trim(o.body, char(9, 10, 13, 32))) > 0)";
+
+/// `_capped_scores`: rowid -> best bm25 of the best `limit` rowids by score.
 fn capped_scores(
     conn: &Connection,
     sql: &str,
@@ -244,7 +253,10 @@ fn capped_scores(
     params.push(Sql::Integer(limit));
     check_params(&params)?;
     let mut stmt = conn
-        .prepare(&format!("{sql} ORDER BY score LIMIT ?"))
+        .prepare(&format!(
+            "WITH hit AS MATERIALIZED ({sql}) \
+             SELECT rid, min(score) AS score FROM hit GROUP BY rid ORDER BY score LIMIT ?"
+        ))
         .map_err(sql_err)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params), |r| {
@@ -325,8 +337,8 @@ pub fn search_candidates(
 
     if !q.fold_fts_query.is_empty() {
         let sql_fold = format!(
-            "SELECT i.rowid AS rid, i.id, i.as_of, bm25(items_fold, {}, {}, {}, {}) AS score FROM items_fold \
-             JOIN items i ON i.rowid = items_fold.rowid WHERE items_fold MATCH ? AND {where_i}",
+            "SELECT i.rowid AS rid, bm25(items_fold, {}, {}, {}, {}) AS score FROM items_fold \
+             JOIN items o ON o.rowid = items_fold.rowid {OWN_OR_JOINED} WHERE items_fold MATCH ? AND {where_i}",
             py_float(WEIGHT_REFS),
             py_float(WEIGHT_TITLE),
             py_float(WEIGHT_TAGS),
@@ -339,8 +351,8 @@ pub fn search_candidates(
 
     if !q.raw_fts_query.is_empty() {
         let sql_raw = format!(
-            "SELECT i.rowid AS rid, i.id, i.as_of, bm25(items_raw, {}, {}) AS score FROM items_raw \
-             JOIN items i ON i.rowid = items_raw.rowid WHERE items_raw MATCH ? AND {where_i}",
+            "SELECT i.rowid AS rid, bm25(items_raw, {}, {}) AS score FROM items_raw \
+             JOIN items o ON o.rowid = items_raw.rowid {OWN_OR_JOINED} WHERE items_raw MATCH ? AND {where_i}",
             py_float(WEIGHT_TITLE),
             py_float(WEIGHT_BODY),
         );
@@ -830,6 +842,81 @@ mod tests {
         assert_eq!(count_matches(&c, "", &all).unwrap(), 0);
         let err = search(&c, "loader", &scoped, &opts(&b), 0).unwrap_err();
         assert_eq!(err.python_text(), "ValueError: --limit must be at least 1");
+    }
+
+    #[test]
+    fn a_joined_note_ranks_where_the_notes_it_holds_would() {
+        let c = store();
+        let find = |q: &str| -> Vec<String> {
+            let found = search(&c, q, &Filters::default(), &opts(&bias()), 10).unwrap();
+            ids(&found).into_iter().map(String::from).collect()
+        };
+        let filler = "The queue fix changed how a timeout is counted and logged. ".repeat(8);
+        let (older, newer) = ("They stop after two tries", filler.trim());
+        let joined = format!("{newer}\n\nOlder version (m_older):\nLoader retries\n{older}");
+        let last = format!("Paged once.\n\nOlder version (m_joined):\nQueue fix\n{joined}");
+        let gone = |by| [("status", "superseded"), ("superseded_by", by)];
+        put(
+            &c,
+            "m_rival",
+            "r",
+            "Loader",
+            "It retries uploads as well",
+            &[],
+        );
+        put(
+            &c,
+            "m_older",
+            "r",
+            "Loader retries",
+            &format!("{older}\n"),
+            &[],
+        );
+        put(&c, "m_newer", "r", "Queue fix", newer, &[]);
+        // not in the order of the title: a phrase hit would rank the joined note first by itself
+        assert_eq!(find("retries loader"), ["m_older", "m_rival"]);
+
+        let set = |id: &str, by: &str| {
+            c.execute(
+                "UPDATE items SET status = 'superseded', superseded_by = ?2 WHERE id = ?1",
+                [id, by],
+            )
+            .unwrap();
+        };
+        let tags = "joined:m_older+m_newer";
+        put(&c, "m_joined", "r", "Queue fix", &joined, &[("tags", tags)]);
+        set("m_older", "m_joined");
+        set("m_newer", "m_joined");
+        assert_eq!(find("retries loader"), ["m_joined", "m_rival"]);
+
+        // joined once more: the first notes count for the last one
+        let tags = format!("{tags},joined:m_joined+m_third");
+        put(&c, "m_last", "r", "Paging", &last, &[("tags", &tags)]);
+        set("m_joined", "m_last");
+        assert_eq!(find("retries loader"), ["m_last", "m_rival"]);
+
+        // the old text was amended away, so its words no longer lead there
+        put(
+            &c,
+            "m_amended",
+            "r",
+            "Paging",
+            "Paged once.",
+            &[("tags", &tags)],
+        );
+        set("m_last", "m_amended");
+        assert_eq!(find("retries loader"), ["m_rival"]);
+
+        // a note replaced by hand never counts for its successor
+        put(
+            &c,
+            "m_hand",
+            "r",
+            "Xylophone",
+            "Paged once.",
+            &gone("m_amended"),
+        );
+        assert_eq!(find("xylophone"), Vec::<String>::new());
     }
 
     #[test]

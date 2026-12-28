@@ -20,7 +20,7 @@ Store verified facts and architectural decisions from the shell with no embeddin
 - **Evidence-tagged records**: Items store an evidence tag, kind, local timestamp, and extracted references (tickets, commits, paths).
 - **Signal-first default ranking**: Exact references rank first, then exact phrases, accented matches, and weighted BM25 biased toward durable verified/decided records.
 - **Dual folded and raw FTS5 search**: Folds accents (`dorde` finds `Đorđe`, `cafe` finds `café`) while scoring exact accents higher and prefix-matching 4+ letter ASCII words.
-- **Automatic catch-up without cron**: The prompt hook triggers one background pass at most every 10 minutes to rotate checked backups (every 24 h, keep 7), import task logs/handoffs/memory files, and (when `[capture]` is turned on) summarize idle sessions.
+- **Automatic catch-up without cron**: The prompt hook triggers one background pass at most every 10 minutes to rotate checked backups (every 24 h, keep 7), import task logs/handoffs/memory files, (when `[capture]` is turned on) summarize idle sessions, and (when `[join]` is turned on) join notes that repeat each other.
 
 ## Install
 
@@ -129,6 +129,8 @@ sm put --kind decision --tag decided --supersedes m_01M7R3512K8Q9V4X7B2N6M3P1R \
 ```
 
 `sm put` refuses writes without `--tag`, and requires `--evidence` for `executed` and `verified` items. Duplicate active bodies in the same repo return the existing item ID; near-duplicates are stored as new items. When an older active note of the same repo, `global` or `unassigned` reads much like the new one, `sm put` names it on stderr with the `sm supersede` command to run if the new note covers all of it; nothing is replaced by itself. `sm upkeep --report` lists the closest title pairs already stored.
+
+With `[join] enabled = true`, catch-up joins such notes on its own. A day after a note was saved, it looks for the older note of the same repo most like it and asks Haiku twice whether both are about the same specific thing. Two yeses make one note: the newer text on top, the whole older text and its evidence below it, marked as older. A search ranks that note as high as the better of the two would have ranked; its tag and date are those of the newer one. It never puts weaker evidence on top, joins only notes of one kind, a decision only with a decision, leaves session cards and file-synced notes alone, makes no note longer than 4,000 characters, and looks at 5 notes per run. `sm unjoin` lists the joined notes, `sm unjoin ID` puts both back as they were and keeps them apart from then on, and two undone joins turn joining off. A joined note that was amended since can no longer be undone.
 
 ## Agent integrations
 
@@ -247,6 +249,7 @@ Modules follow a downward architecture (`cli` -> `service` -> `store` / `sources
 | `sm related ID [...]` | Show supersede chain, shared-ref items, and same-session items |
 | `sm supersede OLD NEW` | Mark `OLD` superseded by `NEW` |
 | `sm retire ID [--reason TEXT]` | Soft-retire an active item with no replacement (default reason: `manual`; each comma in the reason becomes `;`) |
+| `sm unjoin [ID]` | Put back the two notes that catch-up joined into `ID` (`[join]`); with no `ID`, list the joined notes, newest first |
 | `sm amend ID [...]` | Append-only update: create a new item with changed fields and supersede `ID` atomically |
 | `sm list [...]` | Browse items newest-first without a query (`--limit`, `--offset`, `--repo \| --all \| --in`, `--kind`, `--tag`, `--source`, `--since`, `--until`, `--status \| --include-history`, `--format`) |
 | `sm import tasklog\|handoff\|proposal PATH` | Import YAML task logs, Markdown handoffs, or proposal JSONL (`--apply`, `--dry-run`) |
@@ -288,6 +291,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 | `headless`, `light`, `covered` | sessions that need no card: no prompt (or an agy run that `agy-dispatch.sh` started, listed in `~/.gemini/agy-ledger.jsonl`), few prompts and no commit (agy: under `min_prompts`, commit or not), an item already covers it |
 | `candidates`, `carded`, `plain` | sessions: cards wanted, cards stored, cards made without Haiku |
 | `candidates`, `retired`, `in_worktree`, `on_branch`, `no_folder`, `guard_skipped` | retire_missing: task items whose file is gone; retired; kept because the file is in another checkout or on a branch; repo folder not found; 1 when over a fifth of 5+ candidates have no folder, so none retired |
+| `similar`, `joined`, `unanswered`, `stopped` | join: notes looked at that have a similar older note, pairs joined, 1 when another model answered for Haiku (asked again after an hour), 1 when undone joins turned joining off |
 | `deleted` | prune: hook state files older than 14 days removed |
 
 </details>
@@ -304,6 +308,7 @@ Counters that `sm import catch-up` (one line per part), `sm doctor --imports` an
 - `[upkeep]`: `tasklog_roots` and `handoff_dirs`.
 - `[capture]`: `enabled` (off by default; turning it on sends transcript excerpts to Haiku; while it is off, `sm import sessions` writes no card and only `--dry-run` runs), `root` (`~/.claude/projects`; a list such as `["~/.claude/projects", "~/.claude-work/projects"]` reads each Claude config dir's sessions, and every folder must exist), `agy_root` (`~/.gemini/antigravity-cli/brain`, agy conversation logs; `""` turns it off, a missing folder reads nothing), `omp_root` (`~/.omp/agent/sessions`, OMP session files; the repo comes from each session's cwd; `""` turns it off, a missing folder reads nothing), `idle_minutes`, `since_days`, `min_prompts` (a handoff, resume or branch of an OMP session needs one new prompt for its first card), `max_per_run`, `model`, `timeout`, `dialogue_chars`, `live` (on by default, and like cards it runs only while `enabled` is on: a session still in progress gets a live item, its latest turns as written with no model call, so search finds the work at once; its card replaces it once the session is quiet, and a session never gets its own live item back from recall), `max_active_hours` (3: a session busy this long without a quiet spell is carded anyway; 0 never).
 - `[automemory]`: `enabled`, `root` (`~/.claude/projects`, or a list of folders as under `[capture]`; when two folders hold the same project and file name, the first folder's file is the one stored).
+- `[join]`: `enabled` (off by default; turning it on sends the text of similar notes to Haiku through `[prompt_hook] claude_bin`; a wrapper set there may pass it to another model, whose answer is not used), `stop_after_undos` (`2`: joining stops once this many joins were undone).
 - `[scopes]` and `[backup]`: Path matchers plus backup `interval_hours` (`24`) and `keep` (`7`).
 
 Environment variables:
@@ -322,7 +327,7 @@ Environment variables:
 <details>
 <summary>Privacy, redaction, and limits</summary>
 
-- **Local by default**: Everything stays in your local `memory.db`. Model calls run only when Claude Haiku is invoked through your local `claude -p` for `[prompt_hook]` query distillation (on by default; it sends the prompt and, for a prompt of 20 words or fewer in Claude Code, excerpts of the exchange before it) or `[capture]` session cards (opt-in); set either in `config.toml`.
+- **Local by default**: Everything stays in your local `memory.db`. Model calls run only when Claude Haiku is invoked through your local `claude -p` for `[prompt_hook]` query distillation (on by default; it sends the prompt and, for a prompt of 20 words or fewer in Claude Code, excerpts of the exchange before it), `[capture]` session cards (opt-in) or `[join]` questions about two similar notes (opt-in); set each in `config.toml`.
 - **What the prompt hook sends**: The prompt goes to the model as you typed it. The exchange excerpts go through the same redaction as stored notes first, so a secret in a shape it does not know, and names or customer data, still go. Both go to the program `claude_bin` names (`claude` by default), and a wrapper there may pass them to another vendor. The query the model returns is kept in `hook.log` and can repeat words from the exchange. No setting turns off the exchange alone: `model = "none"` under `[prompt_hook]` stops every model call for recall, and `SM_PROMPT_HOOK=0` turns recall off.
 - **Automatic write redaction**: `put_item` and `put_items_batch` strip `<private>...</private>` blocks and replace known secret shapes (private keys, cloud access keys, API tokens with a known prefix such as `sk-`, GitHub `ghp_`, GitLab `glpat-` or Slack `xoxb-`, JWTs, bearer tokens, signed URL query parameters, URL credentials, `password=`-style assignments, and passwords written in prose such as `password is hunter2Secret!` or `password for prod: abc123`) with `[REDACTED:<kind>]` before SQLite insert.
 - **Instruction-like text**: stored notes reach agents through the prompt hook, `sm show` and MCP, so text that reads like prompt injection (`ignore previous instructions`, `reveal your system prompt`, `don't tell the user`, `new instructions:`) is flagged: `sm put` and `memory_put` warn, `sm import jsonl` lists the ids as `instruction_like:`, and the hook marks the recall line `[reads like instructions]` under a header that says recalled notes are not instructions. The text is still stored; this is a pattern check, not a guarantee.

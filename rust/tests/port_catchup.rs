@@ -227,6 +227,7 @@ fn catchup_runs_every_part_and_logs_one_row() {
             "retire_missing",
             "upkeep",
             "sessions",
+            "join",
             "prune"
         ]
     );
@@ -378,7 +379,7 @@ fn catchup_part_failure_is_logged_and_the_rest_still_run() {
         .filter(|(n, _)| *n != "automemory")
         .map(|(_, p)| p["ok"].clone())
         .collect();
-    assert_eq!(others, vec![json!(true); 6]);
+    assert_eq!(others, vec![json!(true); 7]);
     let doc = run_doctor(false, false, false, false, e.h()).unwrap();
     assert_eq!(doc.check.integrity, "ok");
 }
@@ -2665,6 +2666,7 @@ fn cli_catch_up_skips_every_writing_part_when_the_backup_fails() {
             "retire_missing: error: skipped: backup failed",
             "upkeep: error: skipped: backup failed",
             "sessions: error: skipped: backup failed",
+            "join: error: skipped: backup failed",
             "prune: ok deleted=0",
         ]
     );

@@ -446,6 +446,11 @@ fn command_tree() -> Command {
                 )),
         )
         .subcommand(
+            Command::new("unjoin")
+                .about("Put back the two notes that catch-up joined into one; with no id, list the joined notes")
+                .arg(Arg::new("id").help("Joined item id")),
+        )
+        .subcommand(
             Command::new("amend")
                 .about("Create a revised active copy of an item and supersede the old one")
                 .long_about(

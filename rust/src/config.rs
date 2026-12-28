@@ -108,6 +108,14 @@ pub fn defaults_value() -> toml::Value {
             ]),
         ),
         (
+            "join",
+            tbl(vec![
+                // Opt-in: it sends note texts to Haiku.
+                ("enabled", toml::Value::Boolean(false)),
+                ("stop_after_undos", int(2)),
+            ]),
+        ),
+        (
             "query",
             tbl(vec![(
                 "default_bias",
@@ -185,6 +193,14 @@ pub const NOTES: &[(&str, &str)] = &[
     (
         "automemory",
         "Import Claude Code memory files (<root>/<project>/memory/*.md). root may be a list, one per Claude config dir; the first folder wins for a file two hold.",
+    ),
+    (
+        "join",
+        "Join two notes about the same thing into one, the older text kept whole under the newer (Haiku says so twice). Off by default: it sends the text of similar notes to Haiku.",
+    ),
+    (
+        "join.stop_after_undos",
+        "Joining stops once this many joins were undone with `sm unjoin`.",
     ),
     (
         "query",

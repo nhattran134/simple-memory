@@ -4,6 +4,7 @@ pub mod capture;
 pub mod catchup;
 pub mod doctor;
 pub mod import_;
+pub mod join;
 pub mod list;
 pub mod mcp;
 pub mod put;

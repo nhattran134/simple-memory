@@ -583,6 +583,20 @@ pub fn rewrite_query_answered(
     workdir: Option<&str>,
     runner: Runner,
 ) -> Result<(String, Option<String>), SmError> {
+    let proc = ask_model(input, system, model, timeout, claude_bin, workdir, runner)?;
+    Ok((clean_query(&proc.stdout), answered_by(&proc.stderr)))
+}
+
+/// One `claude -p` call with no tools, hooks or saved session. Errors on a failed call.
+pub fn ask_model(
+    input: &str,
+    system: &str,
+    model: &str,
+    timeout: f64,
+    claude_bin: &str,
+    workdir: Option<&str>,
+    runner: Runner,
+) -> Result<Completed, SmError> {
     let binary = if !claude_bin.is_empty() {
         claude_bin.to_string()
     } else if let Some(found) = crate::service::setup::which("claude", None) {
@@ -629,7 +643,7 @@ pub fn rewrite_query_answered(
             proc.returncode
         )));
     }
-    Ok((clean_query(&proc.stdout), answered_by(&proc.stderr)))
+    Ok(proc)
 }
 
 // ---------------------------------------------------------------- payloads and state files

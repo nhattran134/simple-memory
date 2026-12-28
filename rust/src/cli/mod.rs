@@ -18,6 +18,7 @@ pub mod show;
 pub mod stats;
 pub mod supersede;
 pub mod transfer;
+pub mod unjoin;
 pub mod update;
 pub mod upkeep;
 
@@ -276,6 +277,7 @@ fn dispatch(matches: &ArgMatches, out: &mut CliOut) -> Result<i32, SmError> {
         "related" => related::run(sub, out),
         "supersede" => supersede::run(sub, out),
         "retire" => retire::run(sub, out),
+        "unjoin" => unjoin::run(sub, out),
         "amend" => amend::run(sub, out),
         "list" => list::run(sub, out),
         "import" => match sub.subcommand() {

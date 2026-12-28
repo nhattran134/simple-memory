@@ -440,18 +440,13 @@ pub fn is_subprocess_error(e: &SmError) -> bool {
 
 // ---------------------------------------------------------------- state file
 
-fn state_path(home: &Path) -> PathBuf {
-    home.join(STATE_FILE)
-}
-
 /// The state dict, `{}` with no file; a JSON value that is not an object is
 /// a TypeError.
-fn load_state(home: &Path) -> Result<Map<String, Value>, SmError> {
-    let path = state_path(home);
+pub fn load_state(path: &Path) -> Result<Map<String, Value>, SmError> {
     if !path.is_file() {
         return Ok(Map::new());
     }
-    match loads_lenient(&read_text_strict(&path)?)? {
+    match loads_lenient(&read_text_strict(path)?)? {
         Value::Object(d) => Ok(d),
         other => Err(SmError::type_(format!(
             "{} holds {}, expected an object",
@@ -462,17 +457,16 @@ fn load_state(home: &Path) -> Result<Map<String, Value>, SmError> {
 }
 
 /// `json.dumps(state, sort_keys=True)` through a temp file.
-fn save_state(home: &Path, state: &Map<String, Value>) -> Result<(), SmError> {
-    let path = state_path(home);
+pub fn save_state(path: &Path, state: &Map<String, Value>) -> Result<(), SmError> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    let tmp = path.with_file_name(format!("{}.tmp", file_name_str(&path)));
+    let tmp = path.with_file_name(format!("{}.tmp", file_name_str(path)));
     let text = dumps_sorted_ascii(&Value::Object(state.clone()));
     check_utf8(&text)?;
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| SmError::from_io(&e, Some(&tmp)))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| SmError::os(e.raw_os_error().unwrap_or(0), Some(&tmp), Some(&path)))
+    std::fs::rename(&tmp, path)
+        .map_err(|e| SmError::os(e.raw_os_error().unwrap_or(0), Some(&tmp), Some(path)))
 }
 
 fn state_set(
@@ -955,11 +949,12 @@ fn card_rules_head() -> &'static str {
     rules_head(CARD_RULES)
 }
 
-/// Whether a session's first prompt is one of sm's own model calls (a card, or a recall query
-/// rewrite) run through agy: such a session holds nothing of the owner's work.
+/// Whether a session's first prompt is one of sm's own model calls (a card, a recall query rewrite
+/// or a question about two notes) run through agy: such a session holds nothing of the owner's work.
 fn is_sm_model_call(first_prompt: &str) -> bool {
     first_prompt.contains(card_rules_head())
         || first_prompt.contains(rules_head(crate::service::recall::RULES))
+        || first_prompt.contains(rules_head(crate::service::join::JOIN_RULES))
 }
 
 /// Replace `sid`'s live item with one read from its transcript now. A session with no owner prompt
@@ -1206,7 +1201,7 @@ pub fn capture_sessions_val(
 
     let mut counts: IndexMap<&'static str, i64> = COUNT_KEYS.iter().map(|k| (*k, 0)).collect();
     let mut by_repo: IndexMap<String, i64> = IndexMap::new();
-    let mut state = load_state(&home_path)?;
+    let mut state = load_state(&home_path.join(STATE_FILE))?;
     let conn = connect(&db_path_for(Some(&home_str))?.to_string_lossy(), None)?;
     let body = (|| -> Result<(), SmError> {
         let (hex8, full) = covering_ids(&conn)?;
@@ -1392,7 +1387,7 @@ pub fn capture_sessions_val(
     })();
     drop(conn);
     if !dry_run {
-        save_state(&home_path, &state)?;
+        save_state(&home_path.join(STATE_FILE), &state)?;
     }
     body?;
     let mut pairs: Vec<(String, i64)> = by_repo.into_iter().collect();
@@ -1530,10 +1525,10 @@ mod tests {
     #[test]
     fn a_state_file_that_is_not_an_object_is_a_type_error() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        assert!(load_state(home).unwrap().is_empty());
-        std::fs::write(state_path(home), "[]").unwrap();
-        let e = load_state(home).unwrap_err().python_text();
+        let path = dir.path().join(STATE_FILE);
+        assert!(load_state(&path).unwrap().is_empty());
+        std::fs::write(&path, "[]").unwrap();
+        let e = load_state(&path).unwrap_err().python_text();
         assert!(
             e.starts_with("TypeError: ") && e.ends_with(" holds a list, expected an object"),
             "{e}"
@@ -1578,7 +1573,9 @@ mod tests {
             "/plan {}\n\n--- INPUT ---\nfix the sm recall error",
             crate::service::recall::RULES
         );
+        let join = format!("/plan {}", crate::service::join::JOIN_RULES);
         assert!(is_sm_model_call(&card));
+        assert!(is_sm_model_call(&join));
         assert!(is_sm_model_call(&rewrite));
         assert!(!is_sm_model_call("fix the sm recall error"));
         assert!(!is_sm_model_call("You turn one message into a plan"));
